@@ -46,6 +46,7 @@ application {
         } else {
             null
         }
+    applicationDefaultJvmArgs = listOf("--add-opens=java.base/java.nio=ALL-UNNAMED")
     mainClass.set(requestedMain ?: "com.microsoft.graphrag.cli.GraphRagCliKt")
 }
 
@@ -69,6 +70,7 @@ dependencies {
     implementation("com.auth0:java-jwt:4.6.2")
     implementation("tools.jackson.module:jackson-module-kotlin:$jacksonVersion")
     implementation("org.jgrapht:jgrapht-core:$jgraphtVersion")
+    implementation("org.apache.commons:commons-math3:3.6.1")
     implementation("blue.strategic.parquet:parquet-floor:2.5")
     implementation("nl.cwts:networkanalysis:$networkAnalysisVersion")
     implementation("com.github.haifengl:smile-base:$smileVersion")
@@ -84,19 +86,21 @@ dependencies {
     implementation("dev.langchain4j:langchain4j:$langchain4jVersion")
     implementation("dev.langchain4j:langchain4j-open-ai:$langchain4jVersion")
     implementation("dev.langchain4j:langchain4j-ollama:$langchain4jVersion")
-    implementation("dev.langchain4j:langchain4j-community-neo4j:1.24.0-beta34")
 
     implementation("org.openjfx:javafx-base:$javafxVersion:$javafxPlatform")
     implementation("org.openjfx:javafx-graphics:$javafxVersion:$javafxPlatform")
     implementation("org.openjfx:javafx-controls:$javafxVersion:$javafxPlatform")
 
+    implementation("com.azure:azure-identity:1.19.0")
+    implementation("com.azure:azure-cosmos:4.80.0")
+    implementation("com.azure:azure-storage-blob:12.37.2")
+    implementation("org.lance:lance-core:14.0.2")
+    implementation("org.apache.arrow:arrow-vector:18.3.0")
+    implementation("org.apache.arrow:arrow-memory-netty:18.3.0")
+
     // JTokkit
     implementation("com.knuddels:jtokkit:1.1.0")
 
-    // MongoDB
-    implementation("org.mongodb:mongodb-driver-kotlin-coroutine:5.15.0")
-    implementation("org.mongodb:bson-kotlinx:5.15.0")
-    implementation("org.neo4j.driver:neo4j-java-driver:6.4.0")
     implementation("tools.jackson.dataformat:jackson-dataformat-yaml:$jacksonVersion")
 
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit:2.5.0")
@@ -105,7 +109,7 @@ dependencies {
 
 tasks {
     withType<Test> {
-        jvmArgs("-XX:+EnableDynamicAgentLoading")
+        jvmArgs("-XX:+EnableDynamicAgentLoading", "--add-opens=java.base/java.nio=ALL-UNNAMED")
         testLogging {
             events("passed", "skipped", "failed", "standardOut", "standardError")
             showStandardStreams = true
@@ -114,6 +118,7 @@ tasks {
 
     val execute by registering(JavaExec::class) {
         group = "application"
+        jvmArgs(application.applicationDefaultJvmArgs)
         mainClass.set(
             if (project.hasProperty("mainClass")) {
                 project.property("mainClass") as String

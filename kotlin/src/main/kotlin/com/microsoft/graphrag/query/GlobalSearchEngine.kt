@@ -4,6 +4,8 @@ import com.knuddels.jtokkit.Encodings
 import com.knuddels.jtokkit.api.Encoding
 import com.knuddels.jtokkit.api.EncodingType
 import com.microsoft.graphrag.index.CommunityReport
+import com.microsoft.graphrag.query.LocalSearchContextBuilder.ConversationHistory
+import com.microsoft.graphrag.query.LocalSearchContextBuilder.ConversationTurn
 import dev.langchain4j.data.message.SystemMessage
 import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.chat.response.ChatResponse
@@ -11,17 +13,24 @@ import dev.langchain4j.model.chat.response.StreamingChatResponseHandler
 import dev.langchain4j.model.openai.OpenAiStreamingChatModel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import org.apache.commons.math3.random.MersenneTwister
+import java.util.Collections.swap
 import java.util.concurrent.CompletableFuture
+import kotlin.math.abs
 import kotlin.math.min
 
 /**
@@ -92,7 +101,7 @@ class GlobalSearchEngine(
     private val callbacks: List<QueryCallbacks> = emptyList(),
     private val mapSystemPrompt: String = DEFAULT_MAP_SYSTEM_PROMPT,
     private val reduceSystemPrompt: String = DEFAULT_REDUCE_SYSTEM_PROMPT,
-    private val responseType: String = "JSON response (response, score, follow_up_queries)",
+    private val responseType: String = "Multiple Paragraphs",
     private val allowGeneralKnowledge: Boolean = false,
     private val generalKnowledgeInstruction: String = DEFAULT_GENERAL_KNOWLEDGE_INSTRUCTION,
     private val ratingPrompt: String = DEFAULT_COMMUNITY_RATING_PROMPT,
@@ -100,10 +109,17 @@ class GlobalSearchEngine(
     private val reduceMaxLength: Int = 2_000,
     private val maxContextTokens: Int = 8_000,
     private val maxDataTokens: Int = maxContextTokens,
-    private val mapParams: ModelParams = ModelParams(jsonResponse = true),
-    private val reduceParams: ModelParams = ModelParams(jsonResponse = true),
     private val encoding: Encoding = Encodings.newLazyEncodingRegistry().getEncoding(EncodingType.CL100K_BASE),
+    concurrentRequests: Int = 32,
+    private val communityWeights: Map<Int, Int> = emptyMap(),
+    private val shuffleReports: Boolean = true,
+    private val reportShuffleSeed: Int = 86,
+    private val conversationHistoryMaxTurns: Int = 5,
+    private val mapModel: OpenAiStreamingChatModel = streamingModel,
+    private val reduceModel: OpenAiStreamingChatModel = streamingModel,
 ) {
+    private val requestSlots = Semaphore(concurrentRequests)
+
     /**
      * Performs a map-reduce search over the configured community reports and returns the aggregated result.
      *
@@ -124,11 +140,11 @@ class GlobalSearchEngine(
 
             val mapResponses =
                 contextResult.chunks
-                    .map { chunk -> async { mapStep(question, chunk) } }
+                    .map { chunk -> async { requestSlots.withPermit { mapStep(question, chunk) } } }
                     .awaitAll()
             callbacks.forEach { it.onMapResponseEnd(mapResponses) }
 
-            val reduceResult = reduceStep(question, mapResponses, conversationHistory)
+            val reduceResult = reduceStep(question, mapResponses)
 
             val llmCallsCategories =
                 mapOf(
@@ -184,60 +200,84 @@ class GlobalSearchEngine(
         question: String,
         conversationHistory: List<String>,
     ): ContextBuildResult {
-        if (communityReports.isEmpty()) return ContextBuildResult(emptyList(), emptyMap(), 0, 0, 0)
-        val selection = selectReports(question, conversationHistory)
-        val (conversationSection, conversationRecords) = buildConversationSection(conversationHistory)
-        val header = listOf("id", "title", "summary", "rank").joinToString("|")
-        val ratingLookup = selection.contextRecords["reports"]?.associateBy { it["id"] ?: "" }.orEmpty()
-
+        val selection = selectReports(question)
+        val (conversationSection, conversationRecords) =
+            buildConversationHistorySection(
+                ConversationHistory(conversationHistory.map { ConversationTurn(ConversationTurn.Role.USER, it) }),
+                includeUserOnly = true,
+                maxQaTurns = conversationHistoryMaxTurns,
+                recencyBias = false,
+                tokenBudget = maxContextTokens,
+                columnDelimiter = "|",
+                tokenCount = ::tokenCount,
+            )
+        val attributes =
+            selection.reports
+                .firstOrNull()
+                ?.attributes
+                .orEmpty()
+                .keys - setOf("id", "title", "content", "rank", "occurrence weight")
+        val fields = listOf("id", "title") + attributes + listOf("occurrence weight", "content", "rank")
+        val header = "${fields.joinToString("|")}\n"
+        val ratings = selection.contextRecords["reports"].orEmpty().associateBy { it["id"].orEmpty() }
         val chunks = mutableListOf<String>()
-        var current =
-            StringBuilder().apply {
-                if (conversationSection.isNotBlank()) {
-                    append(conversationSection).append("\n\n")
-                }
-                append("-----Reports-----\n$header\n")
-            }
-        var tokens = tokenCount(current.toString())
+        val contextRecords = linkedMapOf<String, List<MutableMap<String, String>>>()
         val records = mutableListOf<MutableMap<String, String>>()
-        for (report in selection.reports) {
-            val rowParts =
-                listOf(
-                    report.id ?: report.communityId.toString(),
-                    report.title ?: report.communityId.toString(),
-                    report.summary,
-                    (report.rank ?: 0.0).toString(),
-                )
-            val row = rowParts.joinToString("|") + "\n"
-            val rowTokens = tokenCount(row)
-            if (tokens + rowTokens > maxContextTokens && current.isNotEmpty()) {
-                chunks += current.toString().trimEnd()
-                current = StringBuilder("-----Reports-----\n$header\n")
-                tokens = tokenCount(current.toString())
-            }
-            current.append(row)
-            tokens += rowTokens
-            records +=
-                header
-                    .split("|")
-                    .zip(rowParts)
-                    .toMap()
-                    .toMutableMap()
-                    .apply {
-                        this["in_context"] = "true"
-                        ratingLookup[report.communityId.toString()]?.get("rating")?.let { this["rating"] = it }
-                    }
+        val maxWeight = selection.reports.maxOfOrNull { communityWeights[it.communityId] ?: 0 }?.coerceAtLeast(1) ?: 1
+        val hasStoredWeight =
+            selection.reports
+                .firstOrNull()
+                ?.attributes
+                ?.containsKey("occurrence weight") == true
+        val candidates = selection.reports.filter { it.rank?.let { rank -> rank.isFinite() && rank >= 0.0 } == true }
+        val reports = if (shuffleReports) shuffleLikePython(candidates) else candidates
+        val historyPrefix = if (conversationSection.isBlank()) "" else "$conversationSection\n\n"
+        val batch = mutableListOf<ReportRow>()
+        val headerTokens = tokenCount("-----Reports-----\n$header")
+        var batchTokens = headerTokens
+
+        fun commit() {
+            if (batch.isEmpty()) return
+            val ordered = batch.sortedWith(compareByDescending<ReportRow> { it.weight }.thenByDescending { it.rank })
+            chunks += historyPrefix + header + ordered.joinToString("") { it.text }
+            records += ordered.map { it.record }
+            batch.clear()
         }
-        if (current.isNotEmpty()) chunks += current.toString().trimEnd()
-        val contextRecords =
-            selection.contextRecords.toMutableMap().apply {
-                if (records.isNotEmpty()) {
-                    this["reports"] = records
+
+        for (report in reports) {
+            val id = report.shortId ?: report.communityId.toString()
+            val content = report.fullContent?.takeIf(String::isNotBlank) ?: report.summary
+            val rank = report.rank ?: 0.0
+            val weight =
+                if (hasStoredWeight) {
+                    report.attributes["occurrence weight"]?.toDoubleOrNull()?.takeIf(Double::isFinite) ?: 0.0
+                } else {
+                    (communityWeights[report.communityId] ?: 0).toDouble() / maxWeight
                 }
-                if (conversationRecords.isNotEmpty()) {
-                    this["conversation"] = conversationRecords.toMutableList()
-                }
+            val cells =
+                listOf(id, report.title ?: report.communityId.toString()) +
+                    attributes.map { report.attributes[it].orEmpty() } + listOf(weight.toString(), content, rank.toString())
+            val row = cells.joinToString("|") { escapeContextCell(it) } + "\n"
+            val rowTokens = tokenCount(row)
+            if (headerTokens + rowTokens > maxContextTokens) continue
+            if (batchTokens + rowTokens > maxContextTokens) {
+                commit()
+                batchTokens = headerTokens
             }
+            val record =
+                fields.zip(cells).toMap().toMutableMap().apply {
+                    this["community_id"] = report.communityId.toString()
+                    this["in_context"] = "true"
+                    ratings[report.communityId.toString()]?.get("rating")?.let { this["rating"] = it }
+                }
+            batch += ReportRow(row, record, weight, rank)
+            batchTokens += rowTokens
+        }
+        commit()
+        val used = records.mapTo(hashSetOf()) { it["community_id"] }
+        records += ratings.filterKeys { it !in used }.values.map { it.toMutableMap().apply { put("in_context", "false") } }
+        if (records.isNotEmpty()) contextRecords["reports"] = records
+        if (conversationRecords.isNotEmpty()) contextRecords["conversation history"] = conversationRecords
         val chunkTokens = chunks.sumOf { tokenCount(it) }
         return ContextBuildResult(
             chunks = chunks,
@@ -257,27 +297,24 @@ class GlobalSearchEngine(
      * or removes parents according to dynamicKeepParent. Accumulates per-report rating metadata and
      * LLM usage metrics incurred during the selection process.
      *
-     * @param question The user question used to evaluate report relevance; conversationHistory is appended to this.
-     * @param conversationHistory Past conversation turns that are appended to the question for relevance evaluation.
+     * @param question The user question used to evaluate report relevance.
      * @return A SelectionResult containing the selected reports (sorted by rank), a map of rating context records
      *         (under the "reports" key when present), and aggregated LLM usage metrics: llmCalls, promptTokens,
      *         and outputTokens.
      */
     @Suppress("LongMethod", "CyclomaticComplexMethod", "NestedBlockDepth", "ReturnCount")
-    private suspend fun selectReports(
-        question: String,
-        conversationHistory: List<String>,
-    ): SelectionResult {
-        val enrichedQuestion = appendConversationHistory(question, conversationHistory)
+    private suspend fun selectReports(question: String): SelectionResult {
         val filtered =
             if (communityLevel != null) {
-                communityReports.filter { levelOf(it.communityId) == communityLevel }
+                communityReports.filter {
+                    val level = levelOf(it.communityId)
+                    if (dynamicCommunitySelection) level <= communityLevel else level == communityLevel
+                }
             } else {
                 communityReports
             }
         if (!dynamicCommunitySelection) {
-            val sorted = filtered.sortedByDescending { it.rank ?: 0.0 }
-            return SelectionResult(sorted, emptyMap(), 0, 0, 0)
+            return SelectionResult(filtered, emptyMap(), 0, 0, 0)
         }
 
         val reportsById = filtered.associateBy { it.communityId }
@@ -303,7 +340,7 @@ class GlobalSearchEngine(
                         .map { id ->
                             val report = reportsById[id]
                             async {
-                                report?.let { rateCommunity(enrichedQuestion, it) }
+                                report?.let { requestSlots.withPermit { rateCommunity(question, it) } }
                             }
                         }.awaitAll()
                 }.filterNotNull()
@@ -311,7 +348,7 @@ class GlobalSearchEngine(
             val next = mutableListOf<Int>()
             for (result in results) {
                 ratings[result.communityId] = result.rating
-                llmCalls += 1
+                llmCalls += dynamicNumRepeats.coerceAtLeast(1)
                 promptTokens += result.promptTokens
                 outputTokens += result.outputTokens
                 if (result.rating >= dynamicThreshold) {
@@ -329,12 +366,7 @@ class GlobalSearchEngine(
             }
         }
 
-        val selectedReports =
-            if (selected.isNotEmpty()) {
-                selected.mapNotNull { reportsById[it] }
-            } else {
-                filtered.sortedByDescending { it.rank ?: 0.0 }
-            }
+        val selectedReports = selected.mapNotNull(reportsById::get)
         val ratingRecords =
             if (ratings.isNotEmpty()) {
                 mapOf(
@@ -352,7 +384,7 @@ class GlobalSearchEngine(
             }
 
         return SelectionResult(
-            reports = selectedReports.sortedByDescending { it.rank ?: 0.0 },
+            reports = selectedReports,
             contextRecords = ratingRecords,
             llmCalls = llmCalls,
             promptTokens = promptTokens,
@@ -408,8 +440,7 @@ class GlobalSearchEngine(
             }
         val prompt =
             ratingPrompt
-                .replace("{description}", description)
-                .replace("{question}", question)
+                .renderQueryPrompt("description" to description, "question" to question)
         var promptTokens = 0
         var outputTokens = 0
         val ratings = mutableListOf<Int>()
@@ -419,13 +450,13 @@ class GlobalSearchEngine(
             outputTokens += tokenCount(answer)
             val rating =
                 runCatching {
-                    val element = Json.parseToJsonElement(answer)
+                    val element = Json.parseToJsonElement(unwrapJsonResponse(answer))
                     (element as? JsonObject)
                         ?.get("rating")
                         ?.jsonPrimitive
                         ?.content
                         ?.toIntOrNull()
-                }.getOrNull() ?: 1
+                }.getOrNull() ?: 0
             ratings += rating
         }
         val rating =
@@ -433,7 +464,7 @@ class GlobalSearchEngine(
                 .groupingBy { it }
                 .eachCount()
                 .maxByOrNull { it.value }
-                ?.key ?: 1
+                ?.key ?: 0
         return RatingResult(
             communityId = report.communityId,
             rating = rating,
@@ -452,15 +483,9 @@ class GlobalSearchEngine(
         question: String,
         context: String,
     ): QueryResult {
-        val prompt =
-            mapSystemPrompt
-                .replace("{context_data}", context)
-                .replace("{max_length}", mapMaxLength.toString())
-                .let { base ->
-                    if (mapParams.jsonResponse) "$base\nReturn ONLY valid JSON per the schema above." else base
-                }
+        val prompt = mapSystemPrompt.renderQueryPrompt("context_data" to context, "max_length" to mapMaxLength)
         val promptTokens = tokenCount(prompt)
-        val answerText = streamAnswer(prompt, question)
+        val answerText = streamAnswer(prompt, question, mapModel)
         val outputTokens = tokenCount(answerText)
         return QueryResult(
             answer = answerText,
@@ -479,13 +504,12 @@ class GlobalSearchEngine(
      * Synthesizes a final answer from per-chunk map responses and optional conversation history.
      *
      * Builds a reduce prompt from key points extracted from `mapResponses` (keeps points with score > 0 unless
-     * general knowledge is allowed), includes the conversation history, and streams a final reduce answer
+     * general knowledge is allowed), streams a final reduce answer
      * while accounting tokens and LLM call counts. If no usable points remain and general knowledge is
      * disallowed, returns a sentinel `NO_DATA_ANSWER` with zero usage metrics.
      *
      * @param question The user question to answer.
      * @param mapResponses The list of map-phase `QueryResult`s whose extracted points will be considered for reduction.
-     * @param conversationHistory Historical turns to include in the reduce context.
      * @return A `QueryResult` containing the synthesized answer, the composed reduce context text, and
      * token/LLM usage categorized for the reduce phase (or a `NO_DATA_ANSWER` result with zero usage when no
      * data is usable).
@@ -494,58 +518,17 @@ class GlobalSearchEngine(
     private suspend fun reduceStep(
         question: String,
         mapResponses: List<QueryResult>,
-        conversationHistory: List<String>,
     ): QueryResult {
-        val (conversationSection, _) = buildConversationSection(conversationHistory)
-        val keyPoints =
-            mapResponses
-                .flatMapIndexed { idx, result ->
-                    parsePoints(result.answer).map { point ->
-                        point.copy(description = "----Analyst ${idx + 1}----\nImportance Score: ${point.score}\n${point.description}")
-                    }
-                }.filter { it.score > 0 || allowGeneralKnowledge }
-        val sorted = keyPoints.sortedByDescending { it.score }
-        if (sorted.isEmpty() && !allowGeneralKnowledge) {
+        val input = buildReductionInput(mapResponses)
+        if (input == null) {
             callbacks.forEach { it.onReduceResponseStart("") }
             callbacks.forEach { it.onReduceResponseEnd(NO_DATA_ANSWER) }
-            return QueryResult(
-                answer = NO_DATA_ANSWER,
-                context = emptyList(),
-                contextRecords = emptyMap(),
-                llmCalls = 0,
-                promptTokens = 0,
-                outputTokens = 0,
-                llmCallsCategories = mapOf("reduce" to 0),
-                promptTokensCategories = mapOf("reduce" to 0),
-                outputTokensCategories = mapOf("reduce" to 0),
-                contextText = "",
-            )
+            return QueryResult(answer = NO_DATA_ANSWER, context = emptyList())
         }
-        val buffer = StringBuilder()
-        var tokens = if (conversationSection.isBlank()) 0 else tokenCount(conversationSection) + tokenCount("\n\n")
-        if (conversationSection.isNotBlank()) {
-            buffer.append(conversationSection).append("\n\n")
-        }
-        for (point in sorted) {
-            val text = point.description + "\n\n"
-            val newTokens = tokenCount(text)
-            if (tokens + newTokens > maxDataTokens) break
-            buffer.append(text)
-            tokens += newTokens
-        }
-        val contextText = buffer.toString().trimEnd()
-        val reducePrompt =
-            reduceSystemPrompt
-                .replace("{report_data}", contextText)
-                .replace("{response_type}", responseType)
-                .replace("{max_length}", reduceMaxLength.toString())
-                .let { prompt -> if (allowGeneralKnowledge) "$prompt\n$generalKnowledgeInstruction" else prompt }
-                .let { base ->
-                    if (reduceParams.jsonResponse) "$base\nReturn ONLY valid JSON per the schema above." else base
-                }
+        val (contextText, reducePrompt) = input
         val promptTokens = tokenCount(reducePrompt)
         callbacks.forEach { it.onReduceResponseStart(contextText) }
-        val answerText = streamAnswer(reducePrompt, question)
+        val answerText = streamAnswer(reducePrompt, question, reduceModel)
         val parsed = JsonAnswerParser.parse(answerText)
         val outputTokens = tokenCount(parsed.raw)
         callbacks.forEach { it.onReduceResponseEnd(answerText) }
@@ -577,7 +560,7 @@ class GlobalSearchEngine(
      */
     private fun parsePoints(response: String): List<Point> {
         return runCatching {
-            val element = Json.parseToJsonElement(response)
+            val element = Json.parseToJsonElement(unwrapJsonResponse(response))
             val points = (element as? JsonObject)?.get("points") as? JsonArray ?: return emptyList()
             points.mapNotNull { item ->
                 val obj = item as? JsonObject ?: return@mapNotNull null
@@ -593,57 +576,7 @@ class GlobalSearchEngine(
      *
      * @return The number of tokens in the given text.
      */
-    private fun tokenCount(text: String): Int = encoding.countTokens(text)
-
-    /**
-     * Builds a textual conversation section and corresponding context records from a list of history turns.
-     *
-     * Each turn is formatted as "turn|content" in a block prefixed by "-----Conversation-----" and a header row.
-     *
-     * @param history Ordered list of conversation turns (earliest first).
-     * @return A Pair where the first element is the formatted conversation section string and the second
-     * element is a list of mutable maps for each turn with keys:
-     * - `"turn"`: turn index (1-based),
-     * - `"content"`: turn text,
-     * - `"in_context"`: `"true"`.
-     */
-    private fun buildConversationSection(history: List<String>): Pair<String, List<MutableMap<String, String>>> {
-        if (history.isEmpty()) return "" to emptyList()
-        val header = "turn|content"
-        val rows = history.mapIndexed { idx, turn -> "${idx + 1}|$turn" }
-        val section = "-----Conversation-----\n$header\n${rows.joinToString("\n")}"
-        val records =
-            rows.mapIndexed { idx, row ->
-                val parts = row.split("|", limit = 2)
-                mutableMapOf(
-                    "turn" to parts.getOrElse(0) { (idx + 1).toString() },
-                    "content" to parts.getOrElse(1) { "" },
-                    "in_context" to "true",
-                )
-            }
-        return section to records
-    }
-
-    /**
-     * Builds a single text block containing the question followed by conversation turns, each on its own line.
-     *
-     * @param question The user's current question (placed first).
-     * @param history Prior conversation turns; each entry is appended as a separate line after the question.
-     * @return The concatenated text: the question followed by each history entry on its own line, with no
-     * trailing newline.
-     */
-    private fun appendConversationHistory(
-        question: String,
-        history: List<String>,
-    ): String =
-        if (history.isEmpty()) {
-            question
-        } else {
-            buildString {
-                appendLine(question)
-                history.forEach { appendLine(it) }
-            }.trimEnd()
-        }
+    private fun tokenCount(text: String): Int = encoding.countTokensOrdinary(text)
 
     /**
      * Sends a prompt to the streaming model, collects streamed tokens, and returns the full response.
@@ -656,10 +589,11 @@ class GlobalSearchEngine(
     private suspend fun streamAnswer(
         systemPrompt: String,
         userMessage: String,
+        model: OpenAiStreamingChatModel = streamingModel,
     ): String {
         val builder = StringBuilder()
         val future = CompletableFuture<String>()
-        streamingModel.chat(
+        model.chat(
             listOf(
                 SystemMessage(systemPrompt),
                 UserMessage(userMessage),
@@ -671,7 +605,7 @@ class GlobalSearchEngine(
                 }
 
                 override fun onCompleteResponse(response: ChatResponse) {
-                    future.complete(builder.toString())
+                    future.complete(builder.toString().ifEmpty { response.aiMessage().text().orEmpty() })
                 }
 
                 override fun onError(error: Throwable) {
@@ -706,52 +640,22 @@ class GlobalSearchEngine(
 
             val mapResponses =
                 coroutineScope {
-                    contextResult.chunks.map { chunk -> async { mapStep(question, chunk) } }.awaitAll()
+                    contextResult.chunks.map { chunk -> async { requestSlots.withPermit { mapStep(question, chunk) } } }.awaitAll()
                 }
             callbacks.forEach { it.onMapResponseEnd(mapResponses) }
 
-            val keyPoints =
-                mapResponses
-                    .flatMapIndexed { idx, result ->
-                        parsePoints(result.answer).map { point ->
-                            point.copy(description = "----Analyst ${idx + 1}----\nImportance Score: ${point.score}\n${point.description}")
-                        }
-                    }.filter { it.score > 0 || allowGeneralKnowledge }
-            val sorted = keyPoints.sortedByDescending { it.score }
-            if (sorted.isEmpty() && !allowGeneralKnowledge) {
+            val input = buildReductionInput(mapResponses)
+            if (input == null) {
                 callbacks.forEach { it.onReduceResponseStart("") }
                 callbacks.forEach { it.onReduceResponseEnd(NO_DATA_ANSWER) }
                 trySend(NO_DATA_ANSWER)
                 close()
                 return@callbackFlow
             }
-            val (conversationSection, _) = buildConversationSection(conversationHistory)
-            val buffer = StringBuilder()
-            var tokens = if (conversationSection.isBlank()) 0 else tokenCount(conversationSection) + tokenCount("\n\n")
-            if (conversationSection.isNotBlank()) {
-                buffer.append(conversationSection).append("\n\n")
-            }
-            for (point in sorted) {
-                val text = point.description + "\n\n"
-                val newTokens = tokenCount(text)
-                if (tokens + newTokens > maxDataTokens) break
-                buffer.append(text)
-                tokens += newTokens
-            }
-            val contextText = buffer.toString().trimEnd()
-            val reducePrompt =
-                reduceSystemPrompt
-                    .replace("{report_data}", contextText)
-                    .replace("{response_type}", responseType)
-                    .replace("{max_length}", reduceMaxLength.toString())
-                    .let { prompt ->
-                        if (allowGeneralKnowledge) "$prompt\n$generalKnowledgeInstruction" else prompt
-                    }.let { base ->
-                        if (reduceParams.jsonResponse) "$base\nReturn ONLY valid JSON per the schema above." else base
-                    }
+            val (contextText, reducePrompt) = input
             callbacks.forEach { it.onReduceResponseStart(contextText) }
             val builder = StringBuilder()
-            streamingModel.chat(
+            reduceModel.chat(
                 listOf(
                     SystemMessage(reducePrompt),
                     UserMessage(question),
@@ -764,6 +668,12 @@ class GlobalSearchEngine(
                     }
 
                     override fun onCompleteResponse(response: ChatResponse) {
+                        if (builder.isEmpty()) {
+                            response.aiMessage().text()?.takeIf(String::isNotEmpty)?.let {
+                                builder.append(it)
+                                trySend(it)
+                            }
+                        }
                         callbacks.forEach { it.onReduceResponseEnd(builder.toString()) }
                         close()
                     }
@@ -774,7 +684,55 @@ class GlobalSearchEngine(
                 },
             )
             awaitClose {}
+        }.buffer(Channel.UNLIMITED)
+
+    private fun buildReductionInput(mapResponses: List<QueryResult>): Pair<String, String>? {
+        val points =
+            mapResponses
+                .flatMapIndexed { index, result ->
+                    parsePoints(result.answer).filter { it.score > 0 }.map { point ->
+                        point.copy(description = "----Analyst ${index + 1}----\nImportance Score: ${point.score}\n${point.description}")
+                    }
+                }.sortedByDescending { it.score }
+        if (points.isEmpty() && !allowGeneralKnowledge) return null
+        val evidence = mutableListOf<String>()
+        var usedTokens = 0
+        for (point in points) {
+            val pointTokens = tokenCount(point.description)
+            if (usedTokens + pointTokens > maxDataTokens) break
+            evidence += point.description
+            usedTokens += pointTokens
         }
+        val context = evidence.joinToString("\n\n")
+        val prompt =
+            reduceSystemPrompt
+                .renderQueryPrompt("report_data" to context, "response_type" to responseType, "max_length" to reduceMaxLength)
+                .let { if (allowGeneralKnowledge) "$it\n$generalKnowledgeInstruction" else it }
+        return context to prompt
+    }
+
+    private fun shuffleLikePython(reports: List<CommunityReport>): List<CommunityReport> {
+        // Python seeds MT19937 with the seed's unsigned magnitude and draws bounded indices by rejection.
+        val random = MersenneTwister(intArrayOf(abs(reportShuffleSeed.toLong()).toInt()))
+        val shuffled = reports.toMutableList()
+        for (index in shuffled.lastIndex downTo 1) {
+            val bound = index + 1
+            val shift = Integer.numberOfLeadingZeros(bound)
+            var candidate: Int
+            do {
+                candidate = random.nextInt().ushr(shift)
+            } while (candidate >= bound)
+            swap(shuffled, index, candidate)
+        }
+        return shuffled
+    }
+
+    private data class ReportRow(
+        val text: String,
+        val record: MutableMap<String, String>,
+        val weight: Double,
+        val rank: Double,
+    )
 
     private data class Point(
         val description: String,
@@ -782,137 +740,18 @@ class GlobalSearchEngine(
     )
 
     companion object {
-        private const val NO_DATA_ANSWER = "I do not know."
+        private const val NO_DATA_ANSWER = "I am sorry but I am unable to answer this question given the provided data."
 
         internal val DEFAULT_COMMUNITY_RATING_PROMPT =
-            """
-            ---Role---
-            You are a helpful assistant responsible for deciding whether the provided information is useful in answering a given question, even if it is only partially relevant.
-            ---Goal---
-            On a scale from 0 to 5, please rate how relevant or helpful is the provided information in answering the question.
-            ---Information---
-            {description}
-            ---Question---
-            {question}
-            ---Target response length and format---
-            Please response in the following JSON format with two entries:
-            - "reason": the reasoning of your rating, please include information that you have considered.
-            - "rating": the relevancy rating from 0 to 5, where 0 is the least relevant and 5 is the most relevant.
-            {
-                "reason": str,
-                "rating": int.
-            }
-            """.trimIndent()
+            loadQueryPrompt("global_search_rating_system_prompt")
 
         internal val DEFAULT_MAP_SYSTEM_PROMPT: String =
-            """
-            ---Role---
-
-            You are a helpful assistant responding to questions about data in the tables provided.
-
-
-            ---Goal---
-
-            Generate a response consisting of a list of key points that responds to the user's question, summarizing all relevant information in the input data tables.
-
-            You should use the data provided in the data tables below as the primary context for generating the response.
-            If you don't know the answer or if the input data tables do not contain sufficient information to provide an answer, just say so. Do not make anything up.
-
-            Each key point in the response should have the following element:
-            - Description: A comprehensive description of the point.
-            - Importance Score: An integer score between 0-100 that indicates how important the point is in answering the user's question. An 'I don't know' type of response should have a score of 0.
-
-            The response should be JSON formatted as follows:
-            {{
-                "points": [
-                    {{"description": "Description of point 1 [Data: Reports (report ids)]", "score": score_value}},
-                    {{"description": "Description of point 2 [Data: Reports (report ids)]", "score": score_value}}
-                ]
-            }}
-
-            The response shall preserve the original meaning and use of modal verbs such as "shall", "may" or "will".
-
-            Points supported by data should list the relevant reports as references as follows:
-            "This is an example sentence supported by data references [Data: Reports (report ids)]"
-
-            * *Do not list more than 5 record ids in a single reference**. Instead, list the top 5 most relevant
-            * record ids and add "+more" to indicate that there are more.
-
-            For example:
-            "Person X is the owner of Company Y and subject to many allegations of wrongdoing [Data: Reports (2, 7, 64, 46, 34, +more)]. He is also CEO of company X [Data: Reports (1, 3)]"
-
-            where 1, 2, 3, 7, 34, 46, and 64 represent the id (not the index) of the relevant data report in the provided tables.
-
-            Do not include information where the supporting evidence for it is not provided.
-
-            Limit your response length to {max_length} words.
-
-            ---Data tables---
-
-            {context_data}
-
-            """.trimIndent()
+            loadQueryPrompt("global_search_map_system_prompt")
 
         internal val DEFAULT_REDUCE_SYSTEM_PROMPT: String =
-            """
-            ---Role---
-
-            You are a helpful assistant responding to questions about a dataset by synthesizing perspectives from multiple analysts.
-
-
-            ---Goal---
-
-            Generate a response of the target length and format that responds to the user's question, summarize all the reports from multiple analysts who focused on different parts of the dataset.
-
-            Note that the analysts' reports provided below are ranked in the **descending order of importance**.
-
-            If you don't know the answer or if the provided reports do not contain sufficient information to provide an answer, just say so. Do not make anything up.
-
-The final response should remove all irrelevant information from the analysts' reports and merge the cleaned information into a comprehensive answer that provides explanations of all the key points and implications appropriate for the response length and format.
-
-            The response shall preserve the original meaning and use of modal verbs such as "shall", "may" or "will".
-
-            The response should also preserve all the data references previously included in the analysts' reports, but do not mention the roles of multiple analysts in the analysis process.
-
-            * *Do not list more than 5 record ids in a single reference**. Instead, list the top 5 most relevant
-            * record ids and add "+more" to indicate that there are more.
-
-            For example:
-
-            "Person X is the owner of Company Y and subject to many allegations of wrongdoing [Data: Reports (2, 7, 34, 46, 64, +more)]. He is also CEO of company X [Data: Reports (1, 3)]"
-
-            where 1, 2, 3, 7, 34, 46, and 64 represent the id (not the index) of the relevant data record.
-
-            Do not include information where the supporting evidence for it is not provided.
-
-            Limit your response length to {max_length} words.
-
----Target response length and format---
-
-{response_type}
-
----Response format---
-
-Return a single JSON object with the following keys:
-{
-  "response": "<answer in markdown>",
-  "score": <integer 0-100>,
-  "follow_up_queries": ["<question 1>", "<question 2>"]
-}
-
-Put your answer in the "response" field, formatted in markdown. If you don't know the answer, say so in the "response" field.
-Use a best-effort score and include up to five follow-up queries relevant to the user's question. If not applicable, use 0 and [].
-
-
----Analyst Reports---
-
-            {report_data}
-            """.trimIndent()
+            loadQueryPrompt("global_search_reduce_system_prompt")
 
         internal val DEFAULT_GENERAL_KNOWLEDGE_INSTRUCTION: String =
-            """
-            The response may also include relevant real-world knowledge outside the dataset, but it must be explicitly annotated with a verification tag [LLM: verify]. For example:
-            "This is an example sentence supported by real-world knowledge [LLM: verify]."
-            """.trimIndent()
+            loadQueryPrompt("global_search_general_knowledge_prompt")
     }
 }

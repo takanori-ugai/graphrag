@@ -16,6 +16,7 @@ import kotlinx.coroutines.withContext
  */
 class EmbedWorkflow(
     private val embeddingModel: EmbeddingModel,
+    private val strict: Boolean = false,
 ) {
     /**
      * Produce vector embeddings for the given document chunks using the workflow's embedding model.
@@ -47,9 +48,9 @@ class EmbedWorkflow(
         }
 
     /**
-     * Produces vector embeddings for the provided entities' names.
+     * Produces vector embeddings for the provided entities' descriptions.
      *
-     * @param entities The entities to embed; each entity's `name` is used to compute its embedding.
+     * @param entities The entities to embed; uses the entity name when its description is empty.
      * @param progress Optional progress handler called as each embedding completes.
      * @param description Human-readable description forwarded to the progress ticker.
      * @return A list of EntityEmbedding objects pairing `entityId` with the computed embedding vector; entities
@@ -65,11 +66,19 @@ class EmbedWorkflow(
             val results =
                 entities.mapNotNull { entity ->
                     ticker()
-                    val vector = embed(entity.name) ?: return@mapNotNull null
+                    val vector = embed("${entity.name}:${entity.description.orEmpty()}") ?: return@mapNotNull null
                     EntityEmbedding(entityId = entity.id, vector = vector)
                 }
             ticker.done()
             results
+        }
+
+    suspend fun embedReports(reports: List<CommunityReport>): List<CommunityReportEmbedding> =
+        withContext(Dispatchers.IO) {
+            reports.mapNotNull { report ->
+                val content = report.fullContent?.takeIf(String::isNotBlank) ?: report.summary
+                embed(content)?.let { CommunityReportEmbedding(report.communityId, it) }
+            }
         }
 
     /**
@@ -88,6 +97,7 @@ class EmbedWorkflow(
                 .asList()
                 .map { it.toDouble() }
         }.getOrElse { e ->
+            if (strict || e is kotlinx.coroutines.CancellationException) throw e
             logger.warn(e) { "Embedding failed for text: ${text.take(50)}..." }
             null
         }

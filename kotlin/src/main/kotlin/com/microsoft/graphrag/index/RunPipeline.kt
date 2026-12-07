@@ -1,6 +1,7 @@
 package com.microsoft.graphrag.index
 
 import com.microsoft.graphrag.logger.Progress
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.encodeToString
@@ -12,15 +13,14 @@ import java.time.Instant
 /**
  * Execute a Pipeline and emit per-workflow run results as a Flow.
  *
- * When `isUpdateRun` is true, the run writes outputs under `config.updateOutputDir`, creates
- * timestamped delta and previous backups, and records an update timestamp in the run state.
+ * An update reads the current snapshot and publishes a merged generation only after every workflow succeeds.
+ * The previous generation remains available to queries already reading it.
  *
  * @param callbacks Callback interface used for progress and workflow lifecycle notifications.
- * @param isUpdateRun If true, run in update mode (produce a delta and backup previous output); otherwise
+ * @param isUpdateRun If true, run in update mode (merge new documents with the previous snapshot); otherwise
  * perform a regular run.
  * @param additionalContext Optional map merged into the pipeline run state under the key `"additional_context"`.
- * @param inputDocumentsJson Optional JSON string of preloaded documents; when provided, it is written into the
- * active output storage and the corresponding document-loading step is skipped.
+ * @param inputDocumentsJson Optional JSON array of preloaded DocumentChunk records.
  * @return A Flow that emits a PipelineRunResult for each executed workflow. On error the Flow emits a single
  * PipelineRunResult describing the failure (workflow name, current state, and error message).
  */
@@ -34,120 +34,79 @@ suspend fun runPipeline(
     inputDocumentsJson: String? = null,
 ): Flow<PipelineRunResult> =
     flow {
-        val inputStorage = FilePipelineStorage(config.inputDir)
-        val outputStorage = FilePipelineStorage(config.outputDir)
-        val cache = NoopCache()
-        val stepsToSkip = mutableSetOf<String>()
-
-        val state = loadExistingState(outputStorage).toMutableMap()
-        if (additionalContext != null) {
-            val existing = state["additional_context"]
-            val add =
-                if (existing is MutableMap<*, *>) {
-                    @Suppress("UNCHECKED_CAST")
-                    existing as MutableMap<String, Any?>
-                } else {
-                    mutableMapOf<String, Any?>().also { state["additional_context"] = it }
+        openIndexLock(config.outputDir).use { channel ->
+            val lock = channel.tryLock() ?: error("Another indexing run is writing to ${config.outputDir}.")
+            lock.use {
+                val active = activeIndexDirectory(config.outputDir)
+                val previous = if (isUpdateRun) loadExistingState(FilePipelineStorage(active)) else null
+                require(previous == null || "text_units" in previous) {
+                    "Incremental updates require a Kotlin index with context.json. Build the index first."
                 }
-            add.putAll(additionalContext)
-        }
+                val preloaded = inputDocumentsJson?.let { Json.decodeFromString<List<DocumentChunk>>(it) }
+                val stage =
+                    if (isUpdateRun || active != config.outputDir) createIndexGeneration(config.outputDir) else config.outputDir
+                val context =
+                    PipelineRunContext(
+                        inputStorage = FilePipelineStorage(config.inputDir),
+                        outputStorage = FilePipelineStorage(stage),
+                        cache = NoopCache(),
+                        callbacks = callbacks,
+                        state = mutableMapOf(),
+                        previousState = previous,
+                        previousStorage = previous?.let { FilePipelineStorage(active) },
+                        preloadedChunks = preloaded,
+                    )
+                if (additionalContext != null) context.state["additional_context"] = additionalContext.toMutableMap()
+                if (isUpdateRun) context.state["update_timestamp"] = timestamp()
 
-        val context: PipelineRunContext
-        val activeOutput: PipelineStorage
+                var lastWorkflow = "<startup>"
+                val start = System.nanoTime()
+                var published = false
+                var notifyingCollector = false
 
-        if (isUpdateRun) {
-            val updateRoot = FilePipelineStorage(config.updateOutputDir)
-            val timestamp = timestamp()
-            val timestamped = updateRoot.child(timestamp)
-            val deltaStorage = timestamped.child("delta")
-            val backup = timestamped.child("previous")
-            copyPreviousOutput(outputStorage, backup)
-            state["update_timestamp"] = timestamp
+                suspend fun report(result: PipelineRunResult) {
+                    notifyingCollector = true
+                    emit(result)
+                    notifyingCollector = false
+                }
 
-            if (inputDocumentsJson != null) {
-                deltaStorage.set("documents.json", inputDocumentsJson)
-                stepsToSkip.add("load_update_documents")
-            }
-
-            context =
-                PipelineRunContext(
-                    inputStorage = inputStorage,
-                    outputStorage = deltaStorage,
-                    cache = cache,
-                    callbacks = callbacks,
-                    state = state,
-                )
-            activeOutput = deltaStorage
-        } else {
-            if (inputDocumentsJson != null) {
-                outputStorage.set("documents.json", inputDocumentsJson)
-                stepsToSkip.add("load_input_documents")
-            }
-
-            context =
-                PipelineRunContext(
-                    inputStorage = inputStorage,
-                    outputStorage = outputStorage,
-                    cache = cache,
-                    callbacks = callbacks,
-                    state = state,
-                )
-            activeOutput = outputStorage
-        }
-
-        var lastWorkflow = "<startup>"
-        val start = System.nanoTime()
-        try {
-            dumpJson(context)
-            val workflows = pipeline.run().filterNot { it.first in stepsToSkip }.toList()
-            val totalWorkflows = workflows.size
-            for ((idx, pair) in workflows.withIndex()) {
-                val (name, fn) = pair
-                context.callbacks.progress(
-                    Progress(
-                        description = "pipeline ",
-                        totalItems = totalWorkflows,
-                        completedItems = idx,
-                    ),
-                )
-                lastWorkflow = name
-                callbacks.workflowStart(name)
-                val wStart = System.nanoTime()
-                val result = fn(config, context)
-                callbacks.workflowEnd(name, result)
-                emit(
-                    PipelineRunResult(
-                        workflow = name,
-                        result = result.result,
-                        state = context.state,
-                        errors = null,
-                    ),
-                )
-                context.stats.workflows[name] = mapOf("overall" to secondsSince(wStart))
-                if (result.stop) {
-                    break
+                try {
+                    val workflows = pipeline.run().toList()
+                    var stopped = false
+                    for ((idx, pair) in workflows.withIndex()) {
+                        val (name, fn) = pair
+                        callbacks.progress(Progress("pipeline ", workflows.size, idx))
+                        lastWorkflow = name
+                        callbacks.workflowStart(name)
+                        val stepStart = System.nanoTime()
+                        val result = fn(config, context)
+                        callbacks.workflowEnd(name, result)
+                        context.stats.workflows[name] = mapOf("overall" to secondsSince(stepStart))
+                        report(PipelineRunResult(name, result.result, context.state, null))
+                        if (result.stop) {
+                            stopped = true
+                            break
+                        }
+                    }
+                    if (!stopped) {
+                        lastWorkflow = "publish_index"
+                        context.stats.totalRuntime = secondsSince(start)
+                        dumpJson(context)
+                        context.outputStorage.set("last_run.txt", "completed at ${Instant.now()}")
+                        callbacks.progress(Progress("pipeline ", workflows.size, workflows.size))
+                        if (stage != config.outputDir) {
+                            publishIndex(config.outputDir, stage)
+                            published = true
+                            report(PipelineRunResult(lastWorkflow, stage.toString(), context.state, null))
+                        }
+                    }
+                } catch (error: Exception) {
+                    if (notifyingCollector || error is CancellationException) throw error
+                    emit(PipelineRunResult(lastWorkflow, null, context.state, listOf(error.message ?: error.javaClass.simpleName)))
+                } finally {
+                    if (!published && stage != config.outputDir) stage.toFile().deleteRecursively()
                 }
             }
-            callbacks.progress(
-                Progress(
-                    description = "pipeline ",
-                    totalItems = totalWorkflows,
-                    completedItems = totalWorkflows,
-                ),
-            )
-            context.stats.totalRuntime = secondsSince(start)
-            dumpJson(context)
-        } catch (t: Throwable) {
-            emit(
-                PipelineRunResult(
-                    workflow = lastWorkflow,
-                    result = null,
-                    state = context.state,
-                    errors = listOf(t.message ?: t.javaClass.simpleName),
-                ),
-            )
-        } finally {
-            persistStatsAndState(context)
         }
     }
 
@@ -194,38 +153,12 @@ private suspend fun dumpJson(context: PipelineRunContext) {
     }
 }
 
-private suspend fun persistStatsAndState(context: PipelineRunContext) {
-    dumpJson(context)
-    context.outputStorage.set("last_run.txt", "completed at ${Instant.now()}")
-}
-
 private fun secondsSince(startNano: Long): Double = (System.nanoTime() - startNano) / 1e9
 
 private fun timestamp(): String =
     java.time.format.DateTimeFormatter
-        .ofPattern("yyyyMMdd-HHmmss")
+        .ofPattern("yyyyMMdd-HHmmss-SSSSSSSSS")
         .format(java.time.LocalDateTime.now())
-
-/**
- * Copy all `.parquet` and `.json` files from the source storage into the destination storage.
- *
- * Files are discovered by their relative paths and written to the destination using the same relative paths.
- * Files that cannot be read from the source are skipped.
- *
- * @param storage Source PipelineStorage to read files from.
- * @param copyStorage Destination PipelineStorage to write copied files into.
- */
-private suspend fun copyPreviousOutput(
-    storage: PipelineStorage,
-    copyStorage: PipelineStorage,
-) {
-    for ((relative, _) in storage.find(Regex("\\.parquet$|\\.json$"))) {
-        val content = storage.get(relative)
-        if (content != null) {
-            copyStorage.set(relative, content)
-        }
-    }
-}
 
 @kotlinx.serialization.Serializable
 private data class StatsSnapshot(

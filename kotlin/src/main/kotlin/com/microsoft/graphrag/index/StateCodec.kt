@@ -59,6 +59,14 @@ object StateCodec {
                                 )
                         }
 
+                        value.all { it is IndexDocument } -> {
+                            result[key] =
+                                json.encodeToJsonElement(
+                                    ListSerializer(IndexDocument.serializer()),
+                                    value.filterIsInstance<IndexDocument>(),
+                                )
+                        }
+
                         value.all { it is TextUnit } -> {
                             result[key] =
                                 json.encodeToJsonElement(ListSerializer(TextUnit.serializer()), value.filterIsInstance<TextUnit>())
@@ -191,19 +199,25 @@ object StateCodec {
                     }
                 }
 
+                "documents" -> {
+                    if (value is JsonArray) {
+                        out[key] = json.decodeFromJsonElement(ListSerializer(IndexDocument.serializer()), value)
+                    }
+                }
+
                 "text_units" -> {
                     if (value is JsonArray) {
                         out[key] = json.decodeFromJsonElement(ListSerializer(TextUnit.serializer()), value)
                     }
                 }
 
-                "entities" -> {
+                "entities", "raw_entities" -> {
                     if (value is JsonArray) {
                         out[key] = json.decodeFromJsonElement(ListSerializer(Entity.serializer()), value)
                     }
                 }
 
-                "relationships" -> {
+                "relationships", "raw_relationships" -> {
                     if (value is JsonArray) {
                         out[key] = json.decodeFromJsonElement(ListSerializer(Relationship.serializer()), value)
                     }
@@ -272,6 +286,10 @@ object StateCodec {
                     if (value is JsonObject) {
                         out[key] = json.decodeFromJsonElement(MapSerializer(Int.serializer(), Int.serializer()), value)
                     }
+                }
+
+                "index_method", "update_timestamp" -> {
+                    if (value is JsonPrimitive) out[key] = value.content
                 }
 
                 "additional_context" -> {

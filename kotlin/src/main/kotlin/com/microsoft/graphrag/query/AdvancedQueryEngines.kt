@@ -10,10 +10,10 @@ import com.microsoft.graphrag.index.CommunityReportEmbedding
 import com.microsoft.graphrag.index.Covariate
 import com.microsoft.graphrag.index.Entity
 import com.microsoft.graphrag.index.EntitySummary
-import com.microsoft.graphrag.index.LocalVectorStore
 import com.microsoft.graphrag.index.Relationship
 import com.microsoft.graphrag.index.TextEmbedding
 import com.microsoft.graphrag.index.TextUnit
+import com.microsoft.graphrag.index.VectorSearch
 import com.microsoft.graphrag.query.LocalSearchContextBuilder.ConversationHistory
 import com.microsoft.graphrag.query.QueryCallbacks
 import dev.langchain4j.model.chat.response.ChatResponse
@@ -27,8 +27,10 @@ import dev.langchain4j.service.SystemMessage
 import dev.langchain4j.service.UserMessage
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.withContext
@@ -47,13 +49,13 @@ import dev.langchain4j.data.message.UserMessage as ChatUserMessage
 /**
  * Local search mirrors the Python local search by prioritizing entity-centric context (entity summaries if available,
  * otherwise source chunks). It now also blends in relationships, claims, community reports, and optional conversation
- * history, falling back to text-unit similarity if no entity vectors are present.
+ * history, with a similarity fallback for legacy indexes lacking source associations.
  */
 @Suppress("LongParameterList")
 class LocalQueryEngine(
     private val streamingModel: OpenAiStreamingChatModel,
     private val embeddingModel: EmbeddingModel,
-    private val vectorStore: LocalVectorStore,
+    private val vectorStore: VectorSearch,
     private val textUnits: List<TextUnit>,
     private val textEmbeddings: List<TextEmbedding>,
     private val entities: List<Entity>,
@@ -71,7 +73,7 @@ class LocalQueryEngine(
     private val columnDelimiter: String = "|",
     private val maxContextChars: Int = 800,
     private val callbacks: List<QueryCallbacks> = emptyList(),
-    private val modelParams: ModelParams = ModelParams(jsonResponse = true),
+    private val modelParams: ModelParams = ModelParams(),
     private val systemPrompt: String = DEFAULT_LOCAL_SEARCH_SYSTEM_PROMPT,
     private val textUnitProp: Double = 0.5,
     private val communityProp: Double = 0.25,
@@ -91,7 +93,8 @@ class LocalQueryEngine(
      * @param question The user's question to answer.
      * @param responseType A descriptor that influences the style or format of the response (injected into the prompt).
      * @param conversationHistory Optional recent conversation turns to include in context; empty list means no history.
-     * @param driftQuery Optional drift/global query string to modify or augment the prompt/context; null to omit.
+     * @param driftQuery Optional overarching DRIFT query.
+     * @param driftFollowups Maximum number of follow-up questions requested by the DRIFT template.
      * @return A QueryResult containing the model's answer text, the context chunks and context records used,
      * any follow-up
      * queries, an optional score, and aggregated LLM call and token usage metrics.
@@ -101,35 +104,14 @@ class LocalQueryEngine(
         responseType: String,
         conversationHistory: List<String> = emptyList(),
         driftQuery: String? = null,
+        driftFollowups: Int = 0,
     ): QueryResult {
         val contextResult =
-            contextBuilder.buildContext(
-                query = question,
-                conversationHistory = toConversationHistory(conversationHistory),
-                conversationHistoryMaxTurns = conversationHistoryMaxTurns,
-                maxContextTokens = maxContextTokens,
-                topKMappedEntities = topKEntities,
-                topKRelationships = topKRelationships,
-                topKClaims = topKClaims,
-                topKCommunities = topKCommunities,
-                textUnitProp = textUnitProp,
-                communityProp = communityProp,
-                includeCommunityRank = true,
-                includeEntityRank = true,
-                includeRelationshipWeight = true,
-                returnCandidateContext = true,
-                contextCallbacks = callbacks.map { cb -> { res -> cb.onContext(res.contextRecords.toMutableContextRecords()) } },
-            )
-        val promptBase = buildPrompt(responseType, contextResult.contextText, driftQuery)
-        val promptWithJson =
-            if (modelParams.jsonResponse) {
-                "$promptBase\n\nReturn ONLY valid JSON per the schema above."
-            } else {
-                promptBase
-            }
+            buildLocalContext(question, conversationHistory)
+        val prompt = buildPrompt(responseType, contextResult.contextText, driftQuery, driftFollowups)
         callbacks.forEach { it.onContext(contextResult.contextRecords) }
-        val parsed = generate(promptWithJson, question)
-        val promptTokens = encoding.countTokens(promptWithJson)
+        val parsed = generate(prompt, question)
+        val promptTokens = encoding.countTokens(prompt)
         val answerText = if (modelParams.jsonResponse) parsed.raw else parsed.response
         val answerTokens = encoding.countTokens(answerText)
         val llmCallsCategories = mapOf("response" to 1, "build_context" to contextResult.llmCalls)
@@ -139,6 +121,7 @@ class LocalQueryEngine(
             answer = answerText,
             context = contextResult.contextChunks,
             contextRecords = contextResult.contextRecords.toImmutableContextRecords(),
+            contextText = contextResult.contextText,
             followUpQueries = parsed.followUps,
             score = parsed.score,
             llmCalls = contextResult.llmCalls + 1,
@@ -161,51 +144,38 @@ class LocalQueryEngine(
     suspend fun buildContext(
         question: String,
         conversationHistory: List<String> = emptyList(),
-    ): List<QueryContextChunk> =
-        contextBuilder
-            .buildContext(
-                query = question,
-                conversationHistory = toConversationHistory(conversationHistory),
-                conversationHistoryMaxTurns = conversationHistoryMaxTurns,
-                maxContextTokens = maxContextTokens,
-                topKMappedEntities = topKEntities,
-                topKRelationships = topKRelationships,
-                topKClaims = topKClaims,
-                topKCommunities = topKCommunities,
-                textUnitProp = textUnitProp,
-                communityProp = communityProp,
-            ).contextChunks
+    ): List<QueryContextChunk> = buildLocalContext(question, conversationHistory).contextChunks
 
-    /**
-     * Builds the system prompt by injecting context, the response type, and an optional global query.
-     *
-     * Replaces `{context_data}` with `context` and `{response_type}` with `responseType`. If the
-     * resulting prompt contains `{global_query}` that placeholder is replaced with `driftQuery`
-     * (or an empty string when `driftQuery` is null). If there is no `{global_query}` placeholder
-     * and `driftQuery` is non-blank, the function appends a new line with `Global query: <driftQuery>`.
-     *
-     * @param responseType A short descriptor of the expected response format or role to inject.
-     * @param context The assembled context block to include in the prompt.
-     * @param driftQuery An optional global query to either replace `{global_query}` or be appended when present.
-     * @return The final prompt string with all applicable replacements and optional appended global query.
-     */
+    private suspend fun buildLocalContext(
+        question: String,
+        conversationHistory: List<String>,
+    ) = contextBuilder.buildContext(
+        query = question,
+        conversationHistory = toConversationHistory(conversationHistory),
+        conversationHistoryMaxTurns = conversationHistoryMaxTurns,
+        maxContextTokens = maxContextTokens,
+        topKMappedEntities = topKEntities,
+        topKRelationships = topKRelationships,
+        topKClaims = topKClaims,
+        topKCommunities = topKCommunities,
+        textUnitProp = textUnitProp,
+        communityProp = communityProp,
+        includeEntityRank = true,
+        includeRelationshipWeight = true,
+    )
+
     private fun buildPrompt(
         responseType: String,
         context: String,
         driftQuery: String?,
+        driftFollowups: Int,
     ): String =
-        systemPrompt
-            .replace("{context_data}", context)
-            .replace("{response_type}", responseType)
-            .let { prompt ->
-                if (prompt.contains("{global_query}")) {
-                    prompt.replace("{global_query}", driftQuery ?: "")
-                } else if (!driftQuery.isNullOrBlank()) {
-                    "$prompt\n\nGlobal query: $driftQuery"
-                } else {
-                    prompt
-                }
-            }
+        systemPrompt.renderQueryPrompt(
+            "context_data" to context,
+            "response_type" to responseType,
+            "global_query" to driftQuery.orEmpty(),
+            "followups" to driftFollowups,
+        )
 
     /**
      * Streams a completion for the given prompt, aggregates the emitted tokens, and parses the final response
@@ -237,7 +207,7 @@ class LocalQueryEngine(
                 }
 
                 override fun onCompleteResponse(response: ChatResponse) {
-                    future.complete(builder.toString())
+                    future.complete(builder.toString().ifEmpty { response.aiMessage().text().orEmpty() })
                 }
 
                 override fun onError(error: Throwable) {
@@ -245,7 +215,7 @@ class LocalQueryEngine(
                 }
             },
         )
-        val raw = runCatching { future.await() }.getOrElse { "No response generated." }
+        val raw = future.await()
         return parseStructuredAnswer(raw)
     }
 
@@ -269,38 +239,17 @@ class LocalQueryEngine(
         responseType: String,
         conversationHistory: List<String> = emptyList(),
         driftQuery: String? = null,
+        driftFollowups: Int = 0,
     ): Flow<String> =
         callbackFlow {
             val contextResult =
-                contextBuilder.buildContext(
-                    query = question,
-                    conversationHistory = toConversationHistory(conversationHistory),
-                    conversationHistoryMaxTurns = conversationHistoryMaxTurns,
-                    maxContextTokens = maxContextTokens,
-                    topKMappedEntities = topKEntities,
-                    topKRelationships = topKRelationships,
-                    topKClaims = topKClaims,
-                    topKCommunities = topKCommunities,
-                    textUnitProp = textUnitProp,
-                    communityProp = communityProp,
-                    includeCommunityRank = true,
-                    includeEntityRank = true,
-                    includeRelationshipWeight = true,
-                    returnCandidateContext = true,
-                    contextCallbacks = callbacks.map { cb -> { res -> cb.onContext(res.contextRecords.toMutableContextRecords()) } },
-                )
-            val promptBase = buildPrompt(responseType, contextResult.contextText, driftQuery)
-            val promptWithJson =
-                if (modelParams.jsonResponse) {
-                    "$promptBase\n\nReturn ONLY valid JSON per the schema above."
-                } else {
-                    promptBase
-                }
+                buildLocalContext(question, conversationHistory)
+            val prompt = buildPrompt(responseType, contextResult.contextText, driftQuery, driftFollowups)
             callbacks.forEach { it.onContext(contextResult.contextRecords) }
             val builder = StringBuilder()
             streamingModel.chat(
                 listOf(
-                    ChatSystemMessage(promptWithJson),
+                    ChatSystemMessage(prompt),
                     ChatUserMessage(question),
                 ),
                 object : StreamingChatResponseHandler {
@@ -311,6 +260,13 @@ class LocalQueryEngine(
                     }
 
                     override fun onCompleteResponse(response: ChatResponse) {
+                        if (builder.isEmpty()) {
+                            response
+                                .aiMessage()
+                                .text()
+                                ?.takeIf(String::isNotEmpty)
+                                ?.let { trySend(it) }
+                        }
                         close()
                     }
 
@@ -320,7 +276,7 @@ class LocalQueryEngine(
                 },
             )
             awaitClose {}
-        }
+        }.buffer(Channel.UNLIMITED)
 
     /**
      * Parses a raw model response string into a ParsedAnswer containing an answer, follow-up queries, and an
@@ -338,7 +294,7 @@ class LocalQueryEngine(
     private fun parseStructuredAnswer(raw: String): ParsedAnswer {
         val fallback = ParsedAnswer(raw = raw, response = raw, followUps = emptyList(), score = null)
         return runCatching {
-            val element = Json.parseToJsonElement(raw)
+            val element = Json.parseToJsonElement(unwrapJsonResponse(raw))
             val obj = element as? JsonObject ?: return fallback
             val response = obj["response"]?.jsonPrimitive?.content ?: raw
             val followUps =
@@ -475,9 +431,7 @@ class GlobalQueryEngine(
             }
         val contextBlock = "$header\n$rows"
         return REDUCE_SYSTEM_PROMPT
-            .replace("{report_data}", contextBlock)
-            .replace("{response_type}", responseType)
-            .replace("{max_length}", "500")
+            .renderQueryPrompt("report_data" to contextBlock, "response_type" to responseType, "max_length" to 500)
     }
 
     /**
@@ -603,9 +557,12 @@ class DriftQueryEngine(
             }
         val contextBlock = "$header\n$rows"
         return DRIFT_LOCAL_SYSTEM_PROMPT
-            .replace("{context_data}", contextBlock)
-            .replace("{response_type}", responseType)
-            .replace("{global_query}", question)
+            .renderQueryPrompt(
+                "context_data" to contextBlock,
+                "response_type" to responseType,
+                "global_query" to question,
+                "followups" to 5,
+            )
     }
 
     /**
@@ -638,153 +595,8 @@ private interface ContextResponder {
 }
 
 internal val DEFAULT_LOCAL_SEARCH_SYSTEM_PROMPT =
-    """
----Role---
+    loadQueryPrompt("local_search_system_prompt")
 
-You are a helpful assistant responding to questions about data in the tables provided.
+private val REDUCE_SYSTEM_PROMPT = GlobalSearchEngine.DEFAULT_REDUCE_SYSTEM_PROMPT
 
-
----Goal---
-
-Generate a response of the target length and format that responds to the user's question, summarizing all information in the input data tables appropriate for the response length and format, and incorporating any relevant general knowledge.
-
-If you don't know the answer, just say so. Do not make anything up.
-
-Points supported by data should list their data references as follows:
-
-"This is an example sentence supported by multiple data references [Data: <dataset name> (record ids); <dataset name> (record ids)]."
-
-Do not list more than 5 record ids in a single reference. Instead, list the top 5 most relevant record ids and add "+more" to indicate that there are more.
-
-For example:
-
-"Person X is the owner of Company Y and subject to many allegations of wrongdoing [Data: Sources (15, 16), Reports (1), Entities (5, 7); Relationships (23); Claims (2, 7, 34, 46, 64, +more)]."
-
-where 15, 16, 1, 5, 7, 23, 2, 7, 34, 46, and 64 represent the id (not the index) of the relevant data record.
-
-Do not include information where the supporting evidence for it is not provided.
-
-
----Target response length and format---
-
-{response_type}
-
----Response format---
-
-Return a single JSON object with the following keys:
-{
-  "response": "<answer in markdown>",
-  "score": <integer 0-100>,
-  "follow_up_queries": ["<question 1>", "<question 2>"]
-}
-
-Put your answer in the "response" field, formatted in markdown. If you don't know the answer, say so in the "response" field.
-Use a best-effort score and include up to five follow-up queries relevant to the user's question. If not applicable, use 0 and [].
-
-
----Data tables---
-
-{context_data}
-    """.trimIndent()
-
-private val REDUCE_SYSTEM_PROMPT =
-    """
----Role---
-
-You are a helpful assistant responding to questions about a dataset by synthesizing perspectives from multiple analysts.
-
-
----Goal---
-
-Generate a response of the target length and format that responds to the user's question, summarize all the reports from multiple analysts who focused on different parts of the dataset.
-
-Note that the analysts' reports provided below are ranked in the **descending order of importance**.
-
-If you don't know the answer or if the provided reports do not contain sufficient information to provide an answer, just say so. Do not make anything up.
-
-The final response should remove all irrelevant information from the analysts' reports and merge the cleaned information into a comprehensive answer that provides explanations of all the key points and implications appropriate for the response length and format.
-
-The response shall preserve the original meaning and use of modal verbs such as "shall", "may" or "will".
-
-The response should also preserve all the data references previously included in the analysts' reports, but do not mention the roles of multiple analysts in the analysis process.
-
-* *Do not list more than 5 record ids in a single reference**. Instead, list the top 5 most relevant record ids
-* and add "+more" to indicate that there are more.
-
-For example:
-
-"Person X is the owner of Company Y and subject to many allegations of wrongdoing [Data: Reports (2, 7, 34, 46, 64, +more)]. He is also CEO of company X [Data: Reports (1, 3)]"
-
-where 1, 2, 3, 7, 34, 46, and 64 represent the id (not the index) of the relevant data record.
-
-Do not include information where the supporting evidence for it is not provided.
-
-Limit your response length to {max_length} words.
-
----Target response length and format---
-
-{response_type}
-
----Response format---
-
-Return a single JSON object with the following keys:
-{
-  "response": "<answer in markdown>",
-  "score": <integer 0-100>,
-  "follow_up_queries": ["<question 1>", "<question 2>"]
-}
-
-Put your answer in the "response" field, formatted in markdown. If you don't know the answer, say so in the "response" field.
-Use a best-effort score and include up to five follow-up queries relevant to the user's question. If not applicable, use 0 and [].
-
-
----Analyst Reports---
-
-{report_data}
-    """.trimIndent()
-
-private val DRIFT_LOCAL_SYSTEM_PROMPT =
-    """
----Role---
-
-You are a helpful assistant responding to questions about data in the tables provided.
-
-
----Goal---
-
-Generate a response of the target length and format that responds to the user's question, summarizing all information in the input data tables appropriate for the response length and format, and incorporating any relevant general knowledge.
-
-If you don't know the answer, just say so. Do not make anything up.
-
-Points supported by data should list their data references as follows:
-
-"This is an example sentence supported by multiple data references [Data: <dataset name> (record ids); <dataset name> (record ids)]."
-
-Do not list more than 5 record ids in a single reference. Instead, list the top 5 most relevant record ids and add "+more" to indicate that there are more.
-
-For example:
-
-"Person X is the owner of Company Y and subject to many allegations of wrongdoing [Data: Sources (15, 16)]."
-
-where 15, 16, 1, 5, 7, 23, 2, 7, 34, 46, and 64 represent the id (not the index) of the relevant data record.
-
-Pay close attention specifically to the Sources tables as it contains the most relevant information for the user query. You will be rewarded for preserving the context of the sources in your response.
-
----Target response length and format---
-
-{response_type}
-
-
----Data tables---
-
-{context_data}
-Add sections and commentary to the response as appropriate for the length and format.
-
-Additionally provide a score between 0 and 100 representing how well the response addresses the overall research question: {global_query}. Based on your response, suggest up to five follow-up questions that could be asked to further explore the topic as it relates to the overall research question. Do not include scores or follow up questions in the "response" field of the JSON, add them to the respective "score" and "follow_up_queries" keys of the JSON output. Format your response as JSON with the following shape:
-
-{
-  "response": "<answer in markdown>",
-  "score": <integer 0-100>,
-  "follow_up_queries": ["<question 1>", "<question 2>"]
-}
-    """.trimIndent()
+internal val DRIFT_LOCAL_SYSTEM_PROMPT = loadQueryPrompt("drift_search_system_prompt")

@@ -3,6 +3,10 @@ package com.microsoft.graphrag.index
 import dev.langchain4j.model.openai.OpenAiChatModel
 import dev.langchain4j.service.AiServices
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.doubleOrNull
 
 /**
  * Generates community summary reports using an LLM.
@@ -14,6 +18,8 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 class CommunityReportWorkflow(
     private val chatModel: OpenAiChatModel,
     private val prompts: PromptRepository = PromptRepository(),
+    private val textOnly: Boolean = false,
+    private val strict: Boolean = false,
 ) {
     private val logger = KotlinLogging.logger {}
     private val reporter = AiServices.create(Reporter::class.java, chatModel)
@@ -41,7 +47,8 @@ class CommunityReportWorkflow(
         priorReports: List<CommunityReport> = emptyList(),
     ): List<CommunityReport> {
         val byCommunity = assignments.groupBy { it.communityId }
-        return byCommunity.map { (communityId, members) ->
+        val generated = mutableListOf<CommunityReport>()
+        return byCommunity.toSortedMap(reverseOrder()).map { (communityId, members) ->
             val communityEntities = entities.filter { e -> members.any { it.entityId == e.id } }
             val communityRelationships =
                 relationships.filter { rel ->
@@ -53,7 +60,7 @@ class CommunityReportWorkflow(
                     textUnits,
                 )
             val communityClaims = claimsForCommunity(communityEntities, claims)
-            val subReports = subReportsForCommunity(communityId, priorReports)
+            val subReports = subReportsForCommunity(communityId, priorReports + generated)
             val summary =
                 if (communityEntities.isEmpty()) {
                     "No entities in this community."
@@ -67,11 +74,48 @@ class CommunityReportWorkflow(
                         subReports,
                     )
                 }
+            val jsonText =
+                summary
+                    .trim()
+                    .removePrefix("```json")
+                    .removePrefix("```")
+                    .removeSuffix("```")
+                    .trim()
+            val structured = runCatching { Json.parseToJsonElement(jsonText) as? JsonObject }.getOrNull()
+
+            fun field(key: String) = (structured?.get(key) as? JsonPrimitive)?.content
+            val title = field("title") ?: "Community $communityId"
+            val synopsis = field("summary") ?: summary
+            val findings = structured?.get("findings")
+            val fullContent =
+                buildString {
+                    appendLine("# $title")
+                    appendLine()
+                    appendLine(synopsis)
+                    (findings as? kotlinx.serialization.json.JsonArray).orEmpty().filterIsInstance<JsonObject>().forEach {
+                        val heading = (it["summary"] as? JsonPrimitive)?.content.orEmpty()
+                        val explanation = (it["explanation"] as? JsonPrimitive)?.content.orEmpty()
+                        appendLine()
+                        appendLine("## $heading")
+                        appendLine(explanation)
+                    }
+                }.trim()
             CommunityReport(
                 communityId = communityId,
-                summary = summary,
+                summary = synopsis,
                 parentCommunityId = hierarchy[communityId],
-            )
+                id = stableIndexId("report", communityId.toString(), members.map { it.entityId }.sorted().joinToString("\u0000")),
+                title = title,
+                rank =
+                    ((structured?.get("rating") ?: structured?.get("rank")) as? JsonPrimitive)
+                        ?.doubleOrNull
+                        ?.takeIf { it.isFinite() && it in 0.0..10.0 } ?: 1.0,
+                fullContent = fullContent,
+                shortId = communityId.toString(),
+                ratingExplanation = field("rating_explanation"),
+                findingsJson = findings?.toString(),
+                fullContentJson = structured?.toString(),
+            ).also(generated::add)
         }
     }
 
@@ -156,6 +200,9 @@ class CommunityReportWorkflow(
         textUnits: List<TextUnit>,
         claims: List<Claim>,
     ): List<String> {
+        if (textOnly && textUnits.isNotEmpty()) {
+            return textUnits.chunked(5).map { batch -> runPrompt(buildTextUnitsSection(batch), maxLength = 220) }
+        }
         if (textUnits.isEmpty()) {
             val contextText =
                 buildString {
@@ -288,14 +335,18 @@ class CommunityReportWorkflow(
     ): String {
         val prompt =
             prompts
-                .loadCommunityReportPrompt()
+                .loadCommunityReportPrompt(textOnly)
                 .replace("{max_report_length}", maxLength.toString())
                 .replace("{input_text}", inputText)
-        return runCatching { reporter.chat(prompt) ?: "" }
-            .getOrElse { e ->
-                logger.warn(e) { "Community report prompt failed" }
-                ""
-            }.trim()
+        return runCatching {
+            val response = reporter.chat(prompt).orEmpty()
+            if (strict) require(response.isNotBlank()) { "Community reporting returned an empty response." }
+            response
+        }.getOrElse { e ->
+            if (strict || e is kotlinx.coroutines.CancellationException) throw e
+            logger.warn(e) { "Community report prompt failed" }
+            ""
+        }.trim()
     }
 
     private interface Reporter {
@@ -312,8 +363,9 @@ class CommunityReportWorkflow(
         textUnits: List<TextUnit>,
     ): List<TextUnit> {
         if (entities.isEmpty() || textUnits.isEmpty()) return emptyList()
-        val chunkIds = entities.map { it.sourceChunkId }.toSet()
-        return textUnits.filter { it.chunkId in chunkIds }
+        val chunkIds = entities.flatMap { it.sourceChunkId.split(",").map(String::trim) }.toSet()
+        val ids = entities.flatMap { it.textUnitIds }.toSet()
+        return textUnits.filter { it.id in ids || it.chunkId in chunkIds }
     }
 
     private fun claimsForCommunity(

@@ -14,6 +14,7 @@ import com.microsoft.graphrag.index.Relationship
 import com.microsoft.graphrag.index.StateCodec
 import com.microsoft.graphrag.index.TextEmbedding
 import com.microsoft.graphrag.index.TextUnit
+import com.microsoft.graphrag.index.activeIndexDirectory
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.MapSerializer
@@ -22,13 +23,14 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
+import org.apache.parquet.conf.PlainParquetConfiguration
 import org.apache.parquet.example.data.Group
 import org.apache.parquet.hadoop.ParquetReader
 import org.apache.parquet.hadoop.example.GroupReadSupport
+import org.apache.parquet.io.LocalInputFile
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.isDirectory
-import org.apache.hadoop.fs.Path as HadoopPath
 
 /**
  * Runtime statistics captured during indexing.
@@ -118,13 +120,21 @@ class QueryIndexLoader(
      * @return The merged QueryIndexData containing all loaded assets and a combined LocalVectorStore.
      * @throws IllegalArgumentException If no index outputs are found for the configured output directories.
      */
-    fun load(): QueryIndexData {
+    fun load(includeVectors: Boolean = true): QueryIndexData {
         val resolvedOutputs = resolveOutputs(outputDirs)
         require(resolvedOutputs.isNotEmpty()) {
             "No index outputs found under ${outputDirs.joinToString { it.toString() }}. Run the index pipeline first."
         }
 
-        val partials = resolvedOutputs.map { loadOutput(it) }
+        val partials =
+            resolvedOutputs.map { output ->
+                val blob = output.blob
+                if (blob == null) {
+                    loadOutput(output, includeVectors)
+                } else {
+                    blob.withLocalArtifacts { loadOutput(output.copy(path = it), includeVectors) }
+                }
+            }
         return mergeOutputs(resolvedOutputs, partials)
     }
 
@@ -144,8 +154,9 @@ class QueryIndexLoader(
     private fun resolveOutputs(candidates: List<QueryIndexConfig>): List<QueryIndexConfig> {
         val outputs = mutableListOf<QueryIndexConfig>()
         candidates.forEach { candidate ->
-            val normalized = candidate.path.toAbsolutePath().normalize()
-            if (looksLikeIndexDir(normalized)) {
+            val root = candidate.path.toAbsolutePath().normalize()
+            val normalized = if (candidate.blob == null) activeIndexDirectory(root) else root
+            if (candidate.blob != null || looksLikeIndexDir(normalized)) {
                 outputs.add(candidate.copy(path = normalized))
             } else if (Files.exists(normalized) && normalized.isDirectory()) {
                 Files
@@ -153,12 +164,13 @@ class QueryIndexLoader(
                     .use { stream ->
                         stream
                             .filter { Files.isDirectory(it) }
-                            .filter { looksLikeIndexDir(it) }
+                            .filter { path -> normalized.relativize(path).none { it.toString().startsWith(".") } }
+                            .filter { looksLikeIndexDir(activeIndexDirectory(it)) }
                             .forEach { found ->
                                 outputs.add(
                                     QueryIndexConfig(
                                         name = "${candidate.name}_${found.fileName}",
-                                        path = found,
+                                        path = activeIndexDirectory(found),
                                     ),
                                 )
                             }
@@ -183,6 +195,8 @@ class QueryIndexLoader(
                 "entities.parquet",
                 "context.json",
                 "vector_store.json",
+                "community_reports.parquet",
+                "community_reports.json",
             )
         return markers.any { Files.exists(dir.resolve(it)) }
     }
@@ -199,33 +213,84 @@ class QueryIndexLoader(
      * @return A PartialIndex containing the loaded components, the resolved vector store path, and the loaded
      * vector payload.
      */
-    private fun loadOutput(outputDir: QueryIndexConfig): PartialIndex {
+    private fun loadOutput(
+        outputDir: QueryIndexConfig,
+        includeVectors: Boolean,
+    ): PartialIndex {
         val state = readContextState(outputDir.path)
 
-        val textUnits = loadTextUnits(outputDir.path).ifEmpty { stateList<TextUnit>(state, "text_units") }
-        val textEmbeddings =
-            loadTextEmbeddings(outputDir.path).ifEmpty { stateList<TextEmbedding>(state, "text_embeddings") }
-        val entities = loadEntities(outputDir.path).ifEmpty { stateList<Entity>(state, "entities") }
-        val entityEmbeddings = loadEntityEmbeddings(outputDir.path).ifEmpty { stateList<EntityEmbedding>(state, "entity_embeddings") }
-        val entitySummaries = loadEntitySummaries(outputDir.path).ifEmpty { stateList<EntitySummary>(state, "entity_summaries") }
-        val relationships = loadRelationships(outputDir.path).ifEmpty { stateList<Relationship>(state, "relationships") }
-        val claims = loadClaims(outputDir.path).ifEmpty { stateList<Claim>(state, "claims") }
-        val covariates = loadCovariates(outputDir.path, state)
-        val communities =
-            loadCommunityAssignments(outputDir.path)
-                .ifEmpty { stateList<CommunityAssignment>(state, "communities") }
-        val communityReports =
-            loadCommunityReports(outputDir.path)
-                .ifEmpty { stateList<CommunityReport>(state, "community_reports") }
-        val communityReportEmbeddings =
-            loadCommunityReportEmbeddings(outputDir.path).ifEmpty {
-                stateList<CommunityReportEmbedding>(state, "community_report_embeddings")
+        val path = outputDir.path
+        val textUnits = loadTextUnits(path).ifEmpty { stateList<TextUnit>(state, "text_units") }
+        val entities = loadEntities(path).ifEmpty { stateList<Entity>(state, "entities") }
+        val entityIds = entities.map { it.id }.toHashSet()
+        val idsByTitle =
+            entities
+                .groupBy { it.name }
+                .mapNotNull { (name, matches) ->
+                    matches.singleOrNull()?.let { name to it.id }
+                }.toMap()
+
+        fun entityId(id: String): String = if (id in entityIds) id else idsByTitle[id] ?: id
+
+        val relationships = loadRelationships(path).ifEmpty { stateList<Relationship>(state, "relationships") }
+        val claims = loadClaims(path).ifEmpty { stateList<Claim>(state, "claims") }
+        val covariates =
+            loadCovariates(path, state).mapValues { (_, rows) ->
+                rows.map { it.copy(subjectId = entityId(it.subjectId)) }
             }
+        val communities = loadCommunityAssignments(path).ifEmpty { stateList<CommunityAssignment>(state, "communities") }
+        val communityReports = loadCommunityReports(path).ifEmpty { stateList<CommunityReport>(state, "community_reports") }
         val communityHierarchy =
-            loadCommunityHierarchy(outputDir.path) ?: stateIntMap(state, "community_hierarchy")
-        val stats = loadStats(outputDir.path)
-        val vectorStorePath = outputDir.path.resolve("vector_store.json")
-        val vectorPayload = LocalVectorStore(vectorStorePath).load()
+            loadCommunityHierarchy(path) ?: stateIntMap(state, "community_hierarchy").ifEmpty {
+                loadCommunityParents(path).ifEmpty {
+                    communityReports.mapNotNull { report -> report.parentCommunityId?.let { report.communityId to it } }.toMap()
+                }
+            }
+        val stats = loadStats(path)
+        val vectorStorePath = path.resolve("vector_store.json")
+        val vectorPayload = if (includeVectors) LocalVectorStore(vectorStorePath).load() else null
+        val lance = outputDir.lanceStore ?: QueryLanceStore(path.resolve("lancedb"))
+        val textEmbeddings =
+            if (includeVectors) {
+                vectorPayload
+                    ?.textEmbeddings
+                    .orEmpty()
+                    .ifEmpty { stateList<TextEmbedding>(state, "text_embeddings") }
+                    .ifEmpty { loadTextEmbeddings(path) }
+                    .ifEmpty { lance.read("text_unit_text", ::TextEmbedding) }
+            } else {
+                emptyList()
+            }
+        val entityEmbeddings =
+            if (includeVectors) {
+                vectorPayload
+                    ?.entityEmbeddings
+                    .orEmpty()
+                    .ifEmpty { stateList<EntityEmbedding>(state, "entity_embeddings") }
+                    .ifEmpty { loadEntityEmbeddings(path) }
+                    .ifEmpty { lance.read("entity_description", ::EntityEmbedding) }
+            } else {
+                emptyList()
+            }
+        val reportsById = communityReports.mapNotNull { report -> report.id?.let { it to report.communityId } }.toMap()
+        val communityReportEmbeddings =
+            if (includeVectors) {
+                stateList<CommunityReportEmbedding>(state, "community_report_embeddings")
+                    .ifEmpty { loadCommunityReportEmbeddings(path) }
+                    .ifEmpty {
+                        readParquet(path.resolve("embeddings.community_full_content.parquet")) { row ->
+                            val id = reportsById[row.string("id")] ?: return@readParquet null
+                            CommunityReportEmbedding(id, row.doubleList("embedding"))
+                        }
+                    }.ifEmpty {
+                        lance.read("community_full_content") { id, vector ->
+                            reportsById[id]?.let { CommunityReportEmbedding(it, vector) }
+                        }
+                    }
+            } else {
+                emptyList()
+            }
+        val entitySummaries = loadEntitySummaries(path).ifEmpty { stateList<EntitySummary>(state, "entity_summaries") }
 
         return PartialIndex(
             name = outputDir.name,
@@ -234,7 +299,7 @@ class QueryIndexLoader(
             entities = entities,
             entityEmbeddings = entityEmbeddings,
             entitySummaries = entitySummaries,
-            relationships = relationships,
+            relationships = relationships.map { it.copy(sourceId = entityId(it.sourceId), targetId = entityId(it.targetId)) },
             claims = claims,
             covariates = covariates,
             communities = communities,
@@ -242,7 +307,6 @@ class QueryIndexLoader(
             communityReportEmbeddings = communityReportEmbeddings,
             communityHierarchy = communityHierarchy,
             vectorStorePath = vectorStorePath,
-            vectorPayload = vectorPayload,
             stats = stats,
         )
     }
@@ -310,14 +374,8 @@ class QueryIndexLoader(
         val covariates = mergeCovariates(updatedPartials)
         val stats = updatedPartials.mapNotNull { it.stats }
 
-        val textEmbeddings =
-            mergeUnique(updatedPartials.map { it.textEmbeddings }) { it.chunkId }.ifEmpty {
-                updatedPartials.mapNotNull { it.vectorPayload?.textEmbeddings }.flatten()
-            }
-        val entityEmbeddings =
-            mergeUnique(updatedPartials.map { it.entityEmbeddings }) { it.entityId }.ifEmpty {
-                updatedPartials.mapNotNull { it.vectorPayload?.entityEmbeddings }.flatten()
-            }
+        val textEmbeddings = mergeUnique(updatedPartials.map { it.textEmbeddings }) { it.chunkId }
+        val entityEmbeddings = mergeUnique(updatedPartials.map { it.entityEmbeddings }) { it.entityId }
 
         val mergedPayload =
             Payload(
@@ -437,7 +495,6 @@ class QueryIndexLoader(
                 communityReportEmbeddings = communityReportEmbeddings,
                 communityHierarchy = communityHierarchy,
                 vectorStorePath = partial.vectorStorePath,
-                vectorPayload = rewriteVectorPayload(partial.vectorPayload, prefix),
                 stats = partial.stats,
             )
         val maxCommunity = communityShift.values.maxOrNull() ?: (communityOffset - 1)
@@ -518,24 +575,6 @@ class QueryIndexLoader(
     }
 
     /**
-     * Prefix embedding identifiers in a payload with the given string.
-     *
-     * @param payload The payload containing text and entity embeddings; may be null.
-     * @param prefix The string to prepend to each embedding's chunk or entity identifier.
-     * @return A new Payload with each text embedding's `chunkId` and each entity embedding's `entityId`
-     * prefixed by `prefix`, or `null` if `payload` is null.
-     */
-    private fun rewriteVectorPayload(
-        payload: Payload?,
-        prefix: String,
-    ): Payload? {
-        payload ?: return null
-        val textEmbeddings = payload.textEmbeddings.map { it.copy(chunkId = prefix + it.chunkId) }
-        val entityEmbeddings = payload.entityEmbeddings.map { it.copy(entityId = prefix + it.entityId) }
-        return Payload(textEmbeddings = textEmbeddings, entityEmbeddings = entityEmbeddings)
-    }
-
-    /**
      * Prefixes each TextUnit's `id` and `chunkId` with the given prefix.
      *
      * @param units The list of TextUnit objects to transform.
@@ -545,7 +584,19 @@ class QueryIndexLoader(
     private fun prefixTextUnits(
         units: List<TextUnit>,
         prefix: String,
-    ): List<TextUnit> = units.map { unit -> unit.copy(id = prefix + unit.id, chunkId = prefix + unit.chunkId) }
+    ): List<TextUnit> =
+        units.map { unit ->
+            unit.copy(
+                id = prefix + unit.id,
+                chunkId = prefix + unit.chunkId,
+                relationshipIds = unit.relationshipIds.map { prefix + it },
+                shortId =
+                    unit.shortId?.let {
+                        prefix +
+                            it
+                    },
+            )
+        }
 
     /**
      * Prefixes the chunkId of each text embedding with the provided string.
@@ -628,6 +679,7 @@ class QueryIndexLoader(
                 sourceChunkId = prefix + rel.sourceChunkId,
                 textUnitIds = rel.textUnitIds.map { prefix + it },
                 id = rel.id?.let { prefix + it },
+                shortId = rel.shortId?.let { prefix + it },
             )
         }
 
@@ -650,6 +702,7 @@ class QueryIndexLoader(
             values.map { cov ->
                 cov.copy(
                     id = prefix + cov.id.ifBlank { "${cov.subjectId}-${cov.covariateType}" },
+                    shortId = cov.shortId?.let { prefix + it },
                     subjectId = prefix + cov.subjectId,
                 )
             }
@@ -901,7 +954,9 @@ class QueryIndexLoader(
      * the file is missing or cannot be read.
      */
     private fun loadTextEmbeddings(outputDir: Path): List<TextEmbedding> =
-        loadTextEmbeddingsFromParquet(outputDir.resolve("text_embeddings.parquet"))
+        loadTextEmbeddingsFromParquet(outputDir.resolve("text_embeddings.parquet")).ifEmpty {
+            loadTextEmbeddingsFromParquet(outputDir.resolve("embeddings.text_unit_text.parquet"))
+        }
 
     /**
      * Loads entity records from the given index output directory.
@@ -920,7 +975,9 @@ class QueryIndexLoader(
      * @return A list of loaded EntityEmbedding objects, or an empty list if no embeddings are available.
      */
     private fun loadEntityEmbeddings(outputDir: Path): List<EntityEmbedding> =
-        loadEntityEmbeddingsFromParquet(outputDir.resolve("entity_embeddings.parquet"))
+        loadEntityEmbeddingsFromParquet(outputDir.resolve("entity_embeddings.parquet")).ifEmpty {
+            loadEntityEmbeddingsFromParquet(outputDir.resolve("embeddings.entity_description.parquet"))
+        }
 
     /**
      * Load entity summary records from the given index output directory.
@@ -974,7 +1031,22 @@ class QueryIndexLoader(
      * @return A list of CommunityReport parsed from the file; returns an empty list if the file is missing or
      * parsing fails.
      */
-    private fun loadCommunityReports(outputDir: Path): List<CommunityReport> {
+    private fun loadCommunityReports(outputDir: Path): List<CommunityReport> =
+        readParquet(outputDir.resolve("community_reports.parquet")) { row ->
+            val community = row.int("community", "community_id") ?: return@readParquet null
+            CommunityReport(
+                communityId = community,
+                summary = row.string("summary").orEmpty(),
+                parentCommunityId = row.int("parent")?.takeIf { it >= 0 },
+                id = row.string("id"),
+                title = row.string("title"),
+                rank = row.double("rank"),
+                fullContent = row.string("full_content"),
+                shortId = community.toString(),
+            )
+        }.ifEmpty { loadCommunityReportsJson(outputDir) }
+
+    private fun loadCommunityReportsJson(outputDir: Path): List<CommunityReport> {
         val jsonPath = outputDir.resolve("community_reports.json")
         if (!Files.exists(jsonPath)) return emptyList()
         return runCatching {
@@ -1020,10 +1092,18 @@ class QueryIndexLoader(
     private fun loadTextUnitsFromParquet(path: Path): List<TextUnit> =
         readParquet(path) { group ->
             val id = group.string("id") ?: return@readParquet null
-            val chunkId = group.string("chunk_id", "chunkId") ?: return@readParquet null
+            val chunkId = group.string("chunk_id", "chunkId") ?: id
             val text = group.string("text") ?: ""
             val sourcePath = group.string("source", "source_path", "sourcePath") ?: ""
-            TextUnit(id, chunkId, text, sourcePath)
+            TextUnit(
+                id,
+                chunkId,
+                text,
+                sourcePath,
+                group.string("human_readable_id", "short_id"),
+                group.stringList("relationship_ids", "relationshipIds"),
+                parseAttributes(group.string("attributes", "properties")),
+            )
         }
 
     /**
@@ -1035,12 +1115,12 @@ class QueryIndexLoader(
     private fun loadEntitiesFromParquet(path: Path): List<Entity> =
         readParquet(path) { group ->
             val id = group.string("id", "entity_id") ?: return@readParquet null
-            val name = group.string("name", "display_name") ?: id
+            val name = group.string("name", "display_name", "title") ?: id
             val type = group.string("type", "category") ?: ""
             val sourceChunkId = group.string("source_chunk_id", "sourceChunkId", "source_id", "chunk_id") ?: ""
             val description = group.string("description")
-            val rank = group.double("rank")
-            val shortId = group.string("short_id", "shortId")
+            val rank = group.double("rank", "degree")
+            val shortId = group.string("short_id", "shortId", "human_readable_id")
             val communityIds = group.intList("community_ids")
             val textUnitIds = group.stringList("text_unit_ids", "textUnitIds")
             val attributes = parseAttributes(group.string("attributes", "properties"))
@@ -1076,9 +1156,9 @@ class QueryIndexLoader(
             val description = group.string("description", "text")
             val sourceChunkId = group.string("source_chunk_id", "sourceChunkId", "chunk_id", "chunkId") ?: ""
             val weight = group.double("weight", "relationship_weight")
-            val rank = group.double("rank")
+            val rank = group.double("rank", "combined_degree")
             val attributes = parseAttributes(group.string("attributes", "properties"))
-            val shortId = group.string("short_id", "shortId")
+            val shortId = group.string("short_id", "shortId", "human_readable_id")
             val id = group.string("id")
             val textUnitIds = group.stringList("text_unit_ids", "textUnitIds")
             Relationship(
@@ -1147,7 +1227,7 @@ class QueryIndexLoader(
     private fun loadTextEmbeddingsFromParquet(path: Path): List<TextEmbedding> =
         readParquet(path) { group ->
             val chunkId = group.string("chunk_id", "chunkId", "id") ?: return@readParquet null
-            val vector = group.doubleList("vector", "embedding", "values")
+            val vector = group.doubleList("vector", "embedding", "values").takeIf { it.isNotEmpty() } ?: return@readParquet null
             TextEmbedding(chunkId, vector)
         }
 
@@ -1160,7 +1240,7 @@ class QueryIndexLoader(
     private fun loadEntityEmbeddingsFromParquet(path: Path): List<EntityEmbedding> =
         readParquet(path) { group ->
             val entityId = group.string("entity_id", "entityId", "id") ?: return@readParquet null
-            val vector = group.doubleList("vector", "embedding", "values")
+            val vector = group.doubleList("vector", "embedding", "values").takeIf { it.isNotEmpty() } ?: return@readParquet null
             EntityEmbedding(entityId, vector)
         }
 
@@ -1192,10 +1272,17 @@ class QueryIndexLoader(
      */
     private fun loadCommunitiesFromParquet(path: Path): List<CommunityAssignment> =
         readParquet(path) { group ->
-            val entityId = group.string("entity_id", "entityId", "id") ?: return@readParquet null
             val communityId = group.int("community_id", "communityId", "community") ?: return@readParquet null
-            CommunityAssignment(entityId, communityId)
-        }
+            val members = group.stringList("entity_ids").ifEmpty { listOfNotNull(group.string("entity_id", "entityId", "id")) }
+            members.map { CommunityAssignment(it, communityId) }
+        }.flatten()
+
+    private fun loadCommunityParents(path: Path): Map<Int, Int> =
+        readParquet(path.resolve("communities.parquet")) { row ->
+            val id = row.int("community") ?: return@readParquet null
+            val parent = row.int("parent")?.takeIf { it >= 0 } ?: return@readParquet null
+            id to parent
+        }.toMap()
 
     /**
      * Loads entity summaries from a Parquet file into a list of EntitySummary.
@@ -1231,16 +1318,22 @@ class QueryIndexLoader(
             val covariateType = group.string("covariate_type", "type") ?: "covariate"
             val attrKey = group.string("name", "key")
             val attrValue = group.string("value")
+            val pythonAttributes =
+                listOf("object_id", "status", "start_date", "end_date", "description")
+                    .mapNotNull { key ->
+                        group.string(key)?.let { key to it }
+                    }.toMap()
             val attributes =
                 when {
                     attrKey != null && attrValue != null -> mapOf(attrKey to attrValue)
-                    else -> parseAttributes(group.string("attributes"))
+                    else -> pythonAttributes + parseAttributes(group.string("attributes"))
                 }
             Covariate(
                 id = id.ifBlank { "$subjectId-$covariateType" },
                 subjectId = subjectId,
                 covariateType = covariateType,
                 attributes = attributes,
+                shortId = group.string("short_id", "shortId", "human_readable_id"),
             )
         }
 
@@ -1287,8 +1380,11 @@ class QueryIndexLoader(
     ): List<T> {
         if (!Files.exists(path)) return emptyList()
         return runCatching {
-            val hadoopPath = HadoopPath(path.toAbsolutePath().normalize().toString())
-            ParquetReader.builder(GroupReadSupport(), hadoopPath).build().use { reader ->
+            val builder =
+                object : ParquetReader.Builder<Group>(LocalInputFile(path), PlainParquetConfiguration()) {
+                    override fun getReadSupport() = GroupReadSupport()
+                }
+            builder.build().use { reader ->
                 generateSequence { reader.read() }
                     .mapNotNull { runCatching { parser(it) }.getOrNull() }
                     .toList()
@@ -1313,7 +1409,7 @@ class QueryIndexLoader(
             if (!hasField(name)) return@firstNotNullOfOrNull null
             val count = getFieldRepetitionCount(name)
             if (count == 0) return@firstNotNullOfOrNull null
-            getString(name, 0)
+            getValueToString(type.getFieldIndex(name), 0)
         }
 
     /**
@@ -1327,7 +1423,7 @@ class QueryIndexLoader(
         candidates.firstNotNullOfOrNull { name ->
             if (!hasField(name)) return@firstNotNullOfOrNull null
             if (getFieldRepetitionCount(name) == 0) return@firstNotNullOfOrNull null
-            getDouble(name, 0)
+            numericValue(name, 0)
         }
 
     /**
@@ -1341,7 +1437,7 @@ class QueryIndexLoader(
         candidates.firstNotNullOfOrNull { name ->
             if (!hasField(name)) return@firstNotNullOfOrNull null
             if (getFieldRepetitionCount(name) == 0) return@firstNotNullOfOrNull null
-            getInteger(name, 0)
+            numericValue(name, 0)?.toInt()
         }
 
     /**
@@ -1353,45 +1449,39 @@ class QueryIndexLoader(
      * @return The list of integers from the first present candidate field, or an empty list if none are present.
      */
     private fun Group.intList(vararg candidates: String): List<Int> =
-        candidates
-            .asSequence()
-            .mapNotNull { name ->
-                if (!hasField(name)) return@mapNotNull null
-                (0 until getFieldRepetitionCount(name)).map { idx -> getInteger(name, idx) }
-            }.firstOrNull() ?: emptyList()
+        listValues(candidates) { group, field, index -> group.numericValue(field, index)?.toInt() }
 
-    /**
-     * Extracts the repeated double values for the first field name that exists on the Group.
-     *
-     * @param candidates One or more candidate field names to check; the function uses the first candidate that
-     * is present and returns all its repeated double values.
-     * @return A list of doubles read from the first present candidate field, or an empty list if none of the
-     * candidates exist.
-     */
     private fun Group.doubleList(vararg candidates: String): List<Double> =
-        candidates
-            .asSequence()
-            .mapNotNull { name ->
-                if (!hasField(name)) return@mapNotNull null
-                (0 until getFieldRepetitionCount(name)).map { idx -> getDouble(name, idx) }
-            }.firstOrNull() ?: emptyList()
+        listValues(candidates) { group, field, index -> group.numericValue(field, index) }
 
-    /**
-     * Retrieves the sequence of string values from the first present repeated field among the given candidate names.
-     *
-     * If multiple candidate field names are provided, the function returns the list of strings for the first
-     * candidate that exists in the Group. If none of the candidates exist, an empty list is returned.
-     *
-     * @param candidates Field names to probe in order of preference.
-     * @return A list of strings from the first found repeated field, or an empty list if none are present.
-     */
     private fun Group.stringList(vararg candidates: String): List<String> =
-        candidates
-            .asSequence()
-            .mapNotNull { name ->
-                if (!hasField(name)) return@mapNotNull null
-                (0 until getFieldRepetitionCount(name)).map { idx -> getString(name, idx) }
-            }.firstOrNull() ?: emptyList()
+        listValues(candidates) { group, field, index -> group.getValueToString(group.type.getFieldIndex(field), index) }
+
+    private fun Group.numericValue(
+        field: String,
+        index: Int,
+    ): Double? = getValueToString(type.getFieldIndex(field), index).toDoubleOrNull()
+
+    private fun <T> Group.listValues(
+        candidates: Array<out String>,
+        decode: (Group, String, Int) -> T?,
+    ): List<T> {
+        val name = candidates.firstOrNull { hasField(it) } ?: return emptyList()
+        return fieldValues(name, decode)
+    }
+
+    private fun <T> Group.fieldValues(
+        name: String,
+        decode: (Group, String, Int) -> T?,
+    ): List<T> =
+        (0 until getFieldRepetitionCount(name)).flatMap { index ->
+            if (type.getType(name).isPrimitive) {
+                listOfNotNull(decode(this, name, index))
+            } else {
+                val child = getGroup(name, index)
+                child.fieldValues(child.type.getFieldName(0), decode)
+            }
+        }
 
     /**
      * Checks whether this Parquet `Group` contains a field with the given name.
@@ -1423,6 +1513,5 @@ private data class PartialIndex(
     val communityReportEmbeddings: List<CommunityReportEmbedding>,
     val communityHierarchy: Map<Int, Int>,
     val vectorStorePath: Path,
-    val vectorPayload: Payload?,
     val stats: IndexStats?,
 )
