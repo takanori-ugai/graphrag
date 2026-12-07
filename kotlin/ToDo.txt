@@ -1,10 +1,32 @@
-Done:  - Multi-index querying: Python multi_index_* APIs keep indexes separate, tolerate missing optional tables, and let
-    callers name/index outputs. Kotlin QueryIndexLoader/GraphRagCli merely merge multiple --data dirs into one dataset,
-    losing index names and skipping per-index handling for absent covariates/reports/etc.
-Todo:  - Model/config parity: Python query CLI loads GraphRagConfig via load_config and ModelManager to honor provider-
-    specific chat/embedding settings (azure/openai/azure_inference, tokens, endpoints). Kotlin QueryCommand/QueryConfigLoader
-    hardcode OpenAI streaming + embeddings via OPENAI_API_KEY and ignore language_model/vector_store config, so it can't run
-    against non-OpenAI providers or reuse Python settings.yaml as-is.
-       - Storage backends: Python _resolve_output_files uses create_storage_from_config + load_table_from_storage
-    (../graphrag/cli/query.py) to read outputs from configured storage (Azure Blob, etc.). Kotlin QueryIndexLoader only
-    walks local folders and vector_store.json/parquet, so remote/custom storages from settings aren't supported.
+Query compatibility
+- Named file or Azure Blob artifact inputs, including Python Parquet graph tables.
+- Python completion_models and embedding_models with OpenAI, Azure OpenAI, and Azure inference endpoints.
+- Local LanceDB collections and exported Parquet embedding snapshots.
+- Basic and Local preserve citation IDs and escape table cells. Global uses full report text and occurrence weights.
+- DRIFT supports HyDE, primer folds, phase-specific model settings and breadth per search depth.
+- Local commits the last fitting prefix of entity-associated relationships and covariates. Candidate records
+  retain their in_context flags after rollback.
+- DRIFT exposes Python-style nodes and weighted edges. Use query --method drift --drift-graph graph.json.
+  Calling search with reduce=false returns the graph JSON without calling the reducer.
+- Remote nearest-neighbor reads use Azure AI Search, Azure Cosmos DB for NoSQL, or Lance collections in S3,
+  Azure object storage, and GCS. Configure vector_store and its index_schema as in Python. One remote vector
+  configuration applies to one graph index. Azure AI Search inspects up to 1,000 report candidates when
+  reconstructing eligible DRIFT results because existing indexes may use a non-filterable key field.
+- Remaining: Cosmos DB and custom storage/table providers for graph artifacts, custom vector/model providers,
+  and LanceDB Cloud db:// connections.
+
+Indexing compatibility
+- Python settings for local storage paths, completion and embedding model IDs, token chunking, claim enablement,
+  requested embedding fields, and compatible custom prompts.
+- Fast indexing uses JVM English noun-phrase rules, weighted co-occurrence, and optional prune_graph settings.
+  The Python TextBlob and spaCy extractors remain separate.
+- Incremental updates add new document paths, merge the graph, and publish a complete local generation.
+  Pass the logical output directory to query. Current and earlier index generations remain on disk.
+- Prompt tuning generates Kotlin JSON-compatible extraction, description, and community templates. Indexing reads
+  them from the project's prompts directory by default, or from explicit workflow prompt paths.
+- Standard extraction accepts Python tuple and Kotlin JSON prompts and applies the configured gleaning limit.
+- Finalized graph and linked documents, text units, covariates, communities, and reports have Python-style Parquet
+  columns. Optional GraphML and embedding snapshots are supported.
+- Remaining: non-text inputs, indexing directly to remote storage, native LanceDB index writing, Python claim
+  tuple prompts, and identical Leiden partitions across JVM and graspologic implementations. Older Kotlin index
+  generations without stored source documents cannot export their original document text.

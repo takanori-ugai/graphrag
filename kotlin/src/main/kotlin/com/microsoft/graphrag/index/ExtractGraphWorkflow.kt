@@ -2,6 +2,7 @@ package com.microsoft.graphrag.index
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
+import dev.langchain4j.data.message.AiMessage
 import dev.langchain4j.data.message.ChatMessage
 import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.openai.OpenAiChatModel
@@ -20,6 +21,7 @@ class ExtractGraphWorkflow(
     private val chatModel: OpenAiChatModel,
     private val prompts: PromptRepository = PromptRepository(),
     private val objectMapper: ObjectMapper = jacksonObjectMapper(),
+    private val strict: Boolean = false,
 ) {
     /**
      * Extracts entities and relationships from the provided document chunks using the configured extraction model.
@@ -30,27 +32,45 @@ class ExtractGraphWorkflow(
     suspend fun extract(
         chunks: List<DocumentChunk>,
         entityTypes: List<String> = DEFAULT_ENTITY_TYPES,
+        maxGleanings: Int = 0,
     ): GraphExtractResult {
         val entities = linkedMapOf<String, EntityAccumulator>()
         val relationships = linkedMapOf<Pair<String, String>, RelationshipAccumulator>()
 
         val entityTypesValue = entityTypes.joinToString(",")
+        require(maxGleanings >= 0) { "extract_graph.max_gleanings must be nonnegative." }
         val promptTemplate = prompts.loadExtractGraphPrompt()
+        val tupleMode = "{tuple_delimiter}" in promptTemplate || COMPLETION_DELIMITER in promptTemplate
 
         for (chunk in chunks) {
             val prompt =
                 promptTemplate
                     .replace("{entity_types}", entityTypesValue)
+                    .replace("{tuple_delimiter}", TUPLE_DELIMITER)
+                    .replace("{record_delimiter}", RECORD_DELIMITER)
+                    .replace("{completion_delimiter}", COMPLETION_DELIMITER)
                     .replace("{input_text}", chunk.text)
-            logger.debug { "ExtractGraph: chunk ${chunk.id} text preview: ${chunk.text.take(200)}" }
-            val parsed =
-                parseJson(
-                    extractJson(prompt),
-                    sourceChunkId = chunk.id,
-                    entities = entities,
-                    relationships = relationships,
-                )
-            logger.debug { "ExtractGraph parsed for chunk ${chunk.id}: entities=${parsed.first}, relationships=${parsed.second}" }
+            val messages = mutableListOf<ChatMessage>(UserMessage(prompt))
+            for (round in 0..maxGleanings) {
+                val response = chat(messages)
+                val parsed = if (tupleMode) parseTuples(response) else parseJson(response)
+                accumulate(parsed, chunk.id, entities, relationships)
+                if (round == maxGleanings) break
+                messages += AiMessage(response)
+                if (round > 0 && tupleMode) {
+                    messages += UserMessage("Are there still omitted entities? Answer Y or N only.")
+                    val decision = chat(messages)
+                    if (!decision.trim().equals("Y", ignoreCase = true)) break
+                    messages += AiMessage(decision)
+                }
+                val format = if (tupleMode) "the same tuple format and delimiters" else "the same JSON format"
+                val empty = if (tupleMode) COMPLETION_DELIMITER else "empty arrays"
+                messages +=
+                    UserMessage(
+                        "Find any omitted entities or relationships in the original text. Return only additional records " +
+                            "in $format. Return $empty if nothing was missed.",
+                    )
+            }
         }
 
         return GraphExtractResult(
@@ -59,38 +79,59 @@ class ExtractGraphWorkflow(
         )
     }
 
-    private fun extractJson(prompt: String): String {
-        val messages =
-            listOf<ChatMessage>(
-                UserMessage(prompt),
-            )
-        return chat(messages)
-    }
-
     private fun chat(messages: List<ChatMessage>): String =
         runCatching { chatModel.chat(messages).aiMessage().text() }
             .getOrElse {
+                if (strict || it is kotlinx.coroutines.CancellationException) throw it
                 logger.warn { "Graph extraction chat failed: ${it.message}" }
                 ""
             }
 
-    @Suppress("ReturnCount")
-    private fun parseJson(
-        raw: String,
+    private fun parseJson(raw: String): GraphExtractionResponse {
+        val json = extractJsonObject(raw)
+        if (strict) requireNotNull(json) { "Graph extraction did not return a JSON object." }
+        if (json == null) return GraphExtractionResponse()
+        return runCatching { objectMapper.readValue(json, GraphExtractionResponse::class.java) }.getOrElse {
+            if (strict || it is kotlinx.coroutines.CancellationException) throw it
+            logger.warn { "Graph extraction JSON decode failed: ${it.message}" }
+            GraphExtractionResponse()
+        }
+    }
+
+    private fun parseTuples(raw: String): GraphExtractionResponse {
+        val entities = mutableListOf<GraphEntity>()
+        val relationships = mutableListOf<GraphRelationship>()
+        raw.substringBefore(COMPLETION_DELIMITER).split(RECORD_DELIMITER).forEach { record ->
+            val fields =
+                record
+                    .trim()
+                    .removeSurrounding("(", ")")
+                    .split(TUPLE_DELIMITER)
+                    .map { it.trim().trim('"') }
+            when {
+                fields.firstOrNull() == "entity" && fields.size >= 4 -> {
+                    entities.add(GraphEntity(fields[1], fields[2], fields[3]))
+                }
+
+                fields.firstOrNull() == "relationship" && fields.size >= 5 -> {
+                    relationships.add(GraphRelationship(fields[1], fields[2], fields[3], fields.last().toDoubleOrNull()))
+                }
+            }
+        }
+        if (strict) {
+            require(entities.isNotEmpty() || relationships.isNotEmpty() || COMPLETION_DELIMITER in raw) {
+                "Graph extraction did not return valid Python tuples."
+            }
+        }
+        return GraphExtractionResponse(entities, relationships)
+    }
+
+    private fun accumulate(
+        parsed: GraphExtractionResponse,
         sourceChunkId: String,
         entities: MutableMap<String, EntityAccumulator>,
         relationships: MutableMap<Pair<String, String>, RelationshipAccumulator>,
-    ): Pair<Int, Int> {
-        if (raw.isBlank()) return 0 to 0
-        val json = extractJsonObject(raw) ?: return 0 to 0
-        val parsed =
-            runCatching { objectMapper.readValue(json, GraphExtractionResponse::class.java) }
-                .getOrElse {
-                    logger.warn { "Graph extraction JSON decode failed: ${it.message}" }
-                    return 0 to 0
-                }
-        var entityCount = 0
-        var relationshipCount = 0
+    ) {
         parsed.entities.forEach { entity ->
             val name = cleanString(entity.name).uppercase()
             val type = cleanString(entity.type).uppercase()
@@ -100,7 +141,6 @@ class ExtractGraphWorkflow(
             acc.type = if (type.isNotBlank()) type else acc.type
             acc.addDescription(description)
             acc.addSourceChunkId(sourceChunkId)
-            entityCount++
         }
 
         parsed.relationships.forEach { rel ->
@@ -115,11 +155,8 @@ class ExtractGraphWorkflow(
             acc.addType(type)
             acc.addDescription(description)
             acc.addSourceChunkId(sourceChunkId)
-            acc.weight += weight
-            relationshipCount++
+            acc.addWeight(sourceChunkId, description, weight)
         }
-
-        return entityCount to relationshipCount
     }
 
     private fun cleanString(value: String): String = value.trim().replace(CONTROL_CHAR_REGEX, "")
@@ -208,7 +245,17 @@ class ExtractGraphWorkflow(
         val target: String,
     ) {
         var type: String = "related_to"
-        var weight: Double = 0.0
+        private val evidence = linkedMapOf<Pair<String, String>, Double>()
+
+        fun addWeight(
+            chunkId: String,
+            description: String,
+            weight: Double,
+        ) {
+            val key = chunkId to description
+            evidence[key] = maxOf(evidence[key] ?: weight, weight)
+        }
+
         private val descriptions = linkedSetOf<String>()
         private val sourceChunkIds = linkedSetOf<String>()
 
@@ -231,11 +278,14 @@ class ExtractGraphWorkflow(
                 type = type,
                 description = descriptions.joinToString("\n").ifBlank { null },
                 sourceChunkId = sourceChunkIds.joinToString(", "),
-                weight = weight,
+                weight = evidence.values.sum(),
             )
     }
 
     companion object {
+        private const val TUPLE_DELIMITER = "<|>"
+        private const val RECORD_DELIMITER = "##"
+        private const val COMPLETION_DELIMITER = "<|COMPLETE|>"
         private val logger = KotlinLogging.logger {}
         private val CONTROL_CHAR_REGEX = Regex("[\\x00-\\x1f\\x7f-\\x9f]")
         private val DEFAULT_ENTITY_TYPES = listOf("organization", "person", "geo", "event")

@@ -52,6 +52,7 @@ class LocalQuestionGen(
     private val contextBuilder: LocalSearchContextBuilder,
     private val callbacks: List<QueryCallbacks> = emptyList(),
     private val encoding: Encoding = Encodings.newLazyEncodingRegistry().getEncoding(EncodingType.CL100K_BASE),
+    private val systemPrompt: String = QUESTION_SYSTEM_PROMPT,
 ) {
     /**
      * Generate one or more questions using the streaming chat model, optionally building or using provided
@@ -351,8 +352,5 @@ class LocalQuestionGen(
     private fun formatPrompt(
         contextData: String,
         questionCount: Int,
-    ): String =
-        QUESTION_SYSTEM_PROMPT
-            .replace("{context_data}", contextData)
-            .replace("{question_count}", questionCount.toString())
+    ): String = systemPrompt.renderQueryPrompt("context_data" to contextData, "question_count" to questionCount)
 }

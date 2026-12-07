@@ -1,14 +1,14 @@
 package com.microsoft.graphrag.index
 
 import com.fasterxml.jackson.annotation.JsonProperty
-import io.github.oshai.kotlinlogging.KotlinLogging
+import com.microsoft.graphrag.query.QueryConfigLoader
+import com.microsoft.graphrag.query.QueryEnvironment
+import com.microsoft.graphrag.query.findSettings
 import tools.jackson.databind.DeserializationFeature
 import tools.jackson.databind.ObjectMapper
 import tools.jackson.dataformat.yaml.YAMLFactory
 import tools.jackson.dataformat.yaml.YAMLMapper
 import tools.jackson.module.kotlin.kotlinModule
-import java.io.IOException
-import java.nio.file.Files
 import java.nio.file.Path
 
 /**
@@ -24,8 +24,6 @@ data class IndexConfig(
  * Loads index configuration from a YAML file under the provided root.
  */
 object IndexConfigLoader {
-    private val logger = KotlinLogging.logger {}
-
     private val mapper: ObjectMapper =
         YAMLMapper
             .builder(YAMLFactory())
@@ -47,29 +45,25 @@ object IndexConfigLoader {
         overrideOutputDir: Path? = null,
     ): IndexConfig {
         val resolvedRoot = root.toAbsolutePath().normalize()
-        val settingsPath =
-            (configPath ?: resolvedRoot.resolve("settings.yaml")).toAbsolutePath().normalize()
-
-        val raw =
-            if (Files.exists(settingsPath)) {
-                try {
-                    mapper.readValue(settingsPath.toFile(), RawIndexConfig::class.java)
-                } catch (e: IOException) {
-                    logger.warn { "Failed to parse $settingsPath ($e); using defaults." }
-                    RawIndexConfig()
-                }
-            } else {
-                if (configPath != null) {
-                    logger.warn { "Config file not found: $settingsPath; using defaults." }
-                }
-                RawIndexConfig()
-            }
+        val settingsPath = findSettings(resolvedRoot, configPath)
+        val raw = settingsPath?.let { mapper.readValue(it.toFile(), RawIndexConfig::class.java) } ?: RawIndexConfig()
+        val (completionModels, embeddingModel, promptTuningModel) = QueryConfigLoader.loadIndexModels(settingsPath)
+        require(raw.input?.type == null || raw.input.type == "text") { "Kotlin indexing currently supports text input." }
+        require((raw.inputStorage ?: raw.input?.storage)?.type in setOf(null, "file")) {
+            "Kotlin indexing currently supports local file input storage."
+        }
+        require(overrideOutputDir != null || raw.outputStorage?.type in setOf(null, "file")) {
+            "Kotlin indexing currently supports local file output storage."
+        }
+        require(raw.updateOutputStorage?.type in setOf(null, "file")) {
+            "Kotlin indexing currently supports local file update storage."
+        }
 
         val configRoot = raw.rootDir?.let { resolvedRoot.resolve(it).normalize() } ?: resolvedRoot
         val inputDir =
             resolveBaseDir(
                 configRoot,
-                raw.input?.storage?.baseDir ?: raw.input?.baseDir,
+                raw.inputStorage?.baseDir ?: raw.input?.storage?.baseDir ?: raw.input?.baseDir,
                 "input",
             )
 
@@ -77,11 +71,14 @@ object IndexConfigLoader {
             overrideOutputDir?.toAbsolutePath()?.normalize()
                 ?: resolveBaseDir(
                     configRoot,
-                    raw.output?.baseDir,
+                    raw.outputStorage?.baseDir ?: raw.output?.baseDir,
                     "output",
                 )
 
-        val updateOutputDir = outputDir.resolve("update_output")
+        val updateOutputDir =
+            resolveBaseDir(configRoot, raw.updateOutputStorage?.baseDir, "update_output")
+        val chunking = raw.chunking
+        require(chunking == null || chunking.type == "tokens") { "Unsupported indexing chunker type: ${chunking?.type}" }
 
         return IndexConfig(
             graphConfig =
@@ -90,6 +87,41 @@ object IndexConfigLoader {
                     inputDir = inputDir,
                     outputDir = outputDir,
                     updateOutputDir = updateOutputDir,
+                    completionModels = completionModels,
+                    embeddingModel = embeddingModel,
+                    promptTuningModel = promptTuningModel,
+                    fastGraph = raw.fastGraph ?: FastGraphConfig(),
+                    clustering = raw.clustering ?: ClusteringConfig(),
+                    snapshots = raw.snapshots ?: IndexSnapshots(),
+                    maxGraphGleanings = raw.extractGraph?.maxGleanings ?: 1,
+                    summaryMaxLength = raw.summarizeDescriptions?.maxLength ?: 500,
+                    summaryMaxInputTokens = raw.summarizeDescriptions?.maxInputTokens ?: 4_000,
+                    pruneGraph = raw.pruneGraph,
+                    filePattern = raw.input?.filePattern?.toRegex(),
+                    entityTypes = raw.extractGraph?.entityTypes ?: listOf("organization", "person", "geo", "event"),
+                    prompts =
+                        PromptRepository(
+                            configRoot,
+                            mapOf(
+                                "extract_graph.txt" to raw.extractGraph?.prompt,
+                                "extract_claims.txt" to raw.extractClaims?.prompt,
+                                "summarize_descriptions.txt" to raw.summarizeDescriptions?.prompt,
+                                "community_report_graph.txt" to raw.communityReports?.graphPrompt,
+                                "community_report_text.txt" to raw.communityReports?.textPrompt,
+                            ).mapNotNull { (file, path) -> path?.let { file to it } }.toMap(),
+                        ),
+                    embeddingNames = raw.embedText?.names?.toSet() ?: DEFAULT_EMBEDDING_NAMES,
+                    extractClaims = raw.extractClaims?.enabled ?: (raw.outputStorage == null),
+                    chunker =
+                        if (chunking == null) {
+                            DocumentChunker()
+                        } else {
+                            DocumentChunker(
+                                chunkSize = chunking.size,
+                                overlap = chunking.overlap,
+                                encodingModel = chunking.encodingModel,
+                            )
+                        },
                 ),
         )
     }
@@ -108,7 +140,7 @@ object IndexConfigLoader {
         configured: String?,
         fallback: String,
     ): Path {
-        val value = configured?.trim().orEmpty()
+        val value = configured?.trim()?.let(QueryEnvironment(root)::expand).orEmpty()
         val path =
             if (value.isBlank()) {
                 root.resolve(fallback)
@@ -131,6 +163,19 @@ data class RawIndexConfig(
     @param:JsonProperty("root_dir") val rootDir: String? = null,
     @param:JsonProperty("input") val input: RawInput? = null,
     @param:JsonProperty("output") val output: RawOutput? = null,
+    @param:JsonProperty("input_storage") val inputStorage: RawStorage? = null,
+    @param:JsonProperty("output_storage") val outputStorage: RawStorage? = null,
+    @param:JsonProperty("update_output_storage") val updateOutputStorage: RawStorage? = null,
+    @param:JsonProperty("extract_claims") val extractClaims: RawClaims? = null,
+    val chunking: RawChunking? = null,
+    val snapshots: IndexSnapshots? = null,
+    @param:JsonProperty("cluster_graph") val clustering: ClusteringConfig? = null,
+    @param:JsonProperty("prune_graph") val pruneGraph: FastGraphPruning? = null,
+    @param:JsonProperty("extract_graph_nlp") val fastGraph: FastGraphConfig? = null,
+    @param:JsonProperty("extract_graph") val extractGraph: RawExtractGraph? = null,
+    @param:JsonProperty("summarize_descriptions") val summarizeDescriptions: RawPrompt? = null,
+    @param:JsonProperty("community_reports") val communityReports: RawCommunityPrompts? = null,
+    @param:JsonProperty("embed_text") val embedText: RawEmbedText? = null,
 )
 
 /**
@@ -140,6 +185,8 @@ data class RawIndexConfig(
  * @property storage Optional nested `storage` section.
  */
 data class RawInput(
+    @param:JsonProperty("file_pattern") val filePattern: String? = null,
+    val type: String? = null,
     @param:JsonProperty("base_dir") val baseDir: String? = null,
     @param:JsonProperty("storage") val storage: RawStorage? = null,
 )
@@ -159,5 +206,39 @@ data class RawOutput(
  * @property baseDir Optional `base_dir` override for storage input resolution.
  */
 data class RawStorage(
+    val type: String = "file",
     @param:JsonProperty("base_dir") val baseDir: String? = null,
+)
+
+data class RawClaims(
+    val enabled: Boolean = false,
+    val prompt: String? = null,
+)
+
+data class RawPrompt(
+    val prompt: String? = null,
+    @param:JsonProperty("max_length") val maxLength: Int? = null,
+    @param:JsonProperty("max_input_tokens") val maxInputTokens: Int? = null,
+)
+
+data class RawExtractGraph(
+    val prompt: String? = null,
+    @param:JsonProperty("max_gleanings") val maxGleanings: Int? = null,
+    @param:JsonProperty("entity_types") val entityTypes: List<String>? = null,
+)
+
+data class RawCommunityPrompts(
+    @param:JsonProperty("graph_prompt") val graphPrompt: String? = null,
+    @param:JsonProperty("text_prompt") val textPrompt: String? = null,
+)
+
+data class RawChunking(
+    val type: String = "tokens",
+    val size: Int = 1200,
+    val overlap: Int = 100,
+    @param:JsonProperty("encoding_model") val encodingModel: String = "o200k_base",
+)
+
+data class RawEmbedText(
+    val names: List<String>? = null,
 )

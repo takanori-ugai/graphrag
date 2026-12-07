@@ -1,5 +1,7 @@
 package com.microsoft.graphrag.index
 
+import com.knuddels.jtokkit.Encodings
+import com.knuddels.jtokkit.api.EncodingType
 import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.openai.OpenAiChatModel
 import dev.langchain4j.service.AiServices
@@ -19,6 +21,7 @@ class SummarizeDescriptionsWorkflow(
     private val prompts: PromptRepository = PromptRepository(),
     private val maxSummaryLength: Int = 120,
     private val maxInputTokens: Int = 800,
+    private val strict: Boolean = false,
 ) {
     private val summarizer = AiServices.create(Summarizer::class.java, chatModel)
 
@@ -30,6 +33,7 @@ class SummarizeDescriptionsWorkflow(
      * @param textUnits Text units used for contextual snippets.
      * @return SummarizationResult containing entity summaries and updated relationships.
      */
+    @Suppress("UNUSED_PARAMETER")
     fun summarize(
         entities: List<Entity>,
         relationships: List<Relationship>,
@@ -37,109 +41,75 @@ class SummarizeDescriptionsWorkflow(
     ): SummarizationResult {
         val entitySummaries =
             entities.map { entity ->
-                val descriptions =
-                    buildEntityDescriptions(
-                        entity = entity,
-                        relationships = relationships,
-                        textUnits = textUnits,
-                    )
-                val summary = summarizeDescriptions(entity.name, descriptions)
+                val summary = summarizeDescriptions(entity.name, descriptions(entity.description))
                 EntitySummary(entityId = entity.id, summary = summary)
             }
-
         val summarizedRelationships =
             relationships.map { relationship ->
-                val descriptions =
-                    buildRelationshipDescriptions(
-                        relationship = relationship,
-                    )
-                val summary =
-                    summarizeDescriptions(
-                        idLabel = Json.encodeToString(listOf(relationship.sourceId, relationship.targetId)),
-                        descriptions = descriptions,
-                    )
-                relationship.copy(description = summary.ifBlank { relationship.description ?: relationship.type })
+                val label = Json.encodeToString(listOf(relationship.sourceId, relationship.targetId))
+                val summary = summarizeDescriptions(label, descriptions(relationship.description))
+                relationship.copy(description = summary.ifBlank { relationship.description })
             }
-
         return SummarizationResult(entitySummaries, summarizedRelationships)
     }
 
-    private fun buildEntityDescriptions(
-        entity: Entity,
-        relationships: List<Relationship>,
-        textUnits: List<TextUnit>,
-    ): List<String> {
-        val relatedDescriptions =
-            relationships
-                .filter { it.sourceId == entity.id || it.targetId == entity.id }
-                .mapNotNull { it.description?.takeIf { desc -> desc.isNotBlank() } }
-        val chunkContext =
-            textUnits
-                .filter { it.chunkId == entity.sourceChunkId }
-                .map { "Context snippet: ${it.text.replace("\n", " ").take(400)}" }
-        val fallback = listOf("${entity.type} entity named ${entity.name}")
-        return (relatedDescriptions + chunkContext + fallback)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-    }
+    private fun descriptions(value: String?): List<String> =
+        value
+            .orEmpty()
+            .lineSequence()
+            .map(String::trim)
+            .filter(String::isNotEmpty)
+            .distinct()
+            .sorted()
+            .toList()
 
-    private fun buildRelationshipDescriptions(relationship: Relationship): List<String> {
-        val desc = relationship.description?.takeIf { it.isNotBlank() }
-        val fallback = "Relationship ${relationship.type} between ${relationship.sourceId} and ${relationship.targetId}"
-        return listOfNotNull(desc, fallback)
-    }
+    private val tokenizer = Encodings.newLazyEncodingRegistry().getEncoding(EncodingType.O200K_BASE)
 
-    @Suppress("ReturnCount")
     private fun summarizeDescriptions(
         idLabel: String,
         descriptions: List<String>,
     ): String {
-        if (descriptions.isEmpty()) return ""
-        if (descriptions.size == 1) return descriptions.first()
+        if (descriptions.size <= 1) return descriptions.firstOrNull().orEmpty()
+        val template = prompts.loadSummarizeDescriptionsPrompt()
+        val overhead = tokenizer.countTokensOrdinary(render(template, idLabel, emptyList()))
+        val available = maxInputTokens - overhead
+        require(available >= 16) { "summarize_descriptions.max_input_tokens is smaller than the prompt budget." }
+        val batch = mutableListOf<String>()
 
-        val promptTemplate = prompts.loadSummarizeDescriptionsPrompt()
-        val promptTokenCost = tokenEstimate(promptTemplate)
-        val maxTokensForContent = maxInputTokens - promptTokenCost
+        fun truncate(text: String): String = tokenizer.decode(tokenizer.encodeOrdinary(text, (available - 8) / 2).tokens)
 
-        var collected = mutableListOf<String>()
-        var remainingTokens = maxTokensForContent
-        var partialResults = descriptions.sorted()
-        var result = ""
-
-        partialResults.forEachIndexed { idx, description ->
-            val descTokens = tokenEstimate(description)
-            collected.add(description)
-            remainingTokens -= descTokens
-
-            val isLast = idx == partialResults.lastIndex
-            val bufferFull = remainingTokens < 0 && collected.size > 1
-            if (bufferFull || isLast) {
-                result = callModel(idLabel, collected)
-                if (!isLast) {
-                    collected = mutableListOf(result)
-                    remainingTokens = maxTokensForContent - tokenEstimate(result)
-                }
+        fun fits(values: List<String>): Boolean = tokenizer.countTokensOrdinary(render(template, idLabel, values)) <= maxInputTokens
+        for (description in descriptions) {
+            val candidate = if (fits(listOf(description))) description else truncate(description)
+            if (batch.isNotEmpty() && !fits(batch + candidate)) {
+                val summary = truncate(callModel(render(template, idLabel, batch)))
+                batch.clear()
+                if (summary.isNotBlank()) batch.add(summary)
             }
+            batch.add(if (fits(batch + candidate)) candidate else truncate(candidate))
+            require(fits(batch)) { "Unable to fit an entity description in the configured token budget." }
         }
-
-        return result.ifBlank { descriptions.joinToString(" ") }
+        return callModel(render(template, idLabel, batch)).ifBlank { descriptions.joinToString(" ") }
     }
 
-    private fun callModel(
+    private fun render(
+        template: String,
         idLabel: String,
         descriptions: List<String>,
-    ): String {
-        val prompt =
-            prompts
-                .loadSummarizeDescriptionsPrompt()
-                .replace("{entity_name}", idLabel)
-                .replace("{description_list}", Json.encodeToString(descriptions))
-                .replace("{max_length}", maxSummaryLength.toString())
-        val response = runCatching { summarizer.chat(prompt) }.getOrNull()
+    ): String =
+        template
+            .replace("{entity_name}", idLabel)
+            .replace("{max_length}", maxSummaryLength.toString())
+            .replace("{description_list}", Json.encodeToString(descriptions))
+
+    private fun callModel(prompt: String): String {
+        val response =
+            runCatching { summarizer.chat(prompt) }.getOrElse {
+                if (strict || it is kotlinx.coroutines.CancellationException) throw it
+                null
+            }
         return response?.trim().orEmpty()
     }
-
-    private fun tokenEstimate(text: String): Int = (text.length / 4).coerceAtLeast(1)
 
     private interface Summarizer {
         @dev.langchain4j.service.SystemMessage(

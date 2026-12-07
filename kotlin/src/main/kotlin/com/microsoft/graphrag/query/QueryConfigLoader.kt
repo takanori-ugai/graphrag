@@ -1,5 +1,6 @@
 package com.microsoft.graphrag.query
 
+import com.fasterxml.jackson.annotation.JsonAlias
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.microsoft.graphrag.prompts.query.QUESTION_SYSTEM_PROMPT
@@ -40,6 +41,9 @@ data class QueryConfig(
     val global: GlobalSearchConfig,
     val drift: DriftSearchConfig,
     val questionPrompt: String,
+    val embeddingConfigs: Map<String, QueryModelConfig> = emptyMap(),
+    val concurrentRequests: Int = 32,
+    val remoteVectors: RemoteVectorConfig? = null,
 )
 
 /**
@@ -51,6 +55,8 @@ data class QueryConfig(
 data class QueryIndexConfig(
     val name: String,
     val path: Path,
+    val blob: QueryBlobStorage? = null,
+    val lanceStore: QueryLanceStore? = null,
 )
 
 /**
@@ -62,6 +68,7 @@ data class QueryIndexConfig(
 data class QueryModelConfig(
     val model: String?,
     val params: ModelParams = ModelParams(),
+    val connection: QueryModelConnection = QueryModelConnection(),
 )
 
 /**
@@ -167,6 +174,29 @@ data class DriftSearchConfig(
     val chat: QueryModelConfig?,
     val embeddingModel: String?,
     val maxIterations: Int,
+    val primerReportLimit: Int = 20,
+    val localPrompt: String? = null,
+    val primerFolds: Int = 5,
+    val concurrency: Int = 32,
+    val dataMaxTokens: Int = 12_000,
+    val primerMaxTokens: Int? = null,
+    val reduceTemperature: Double = 0.0,
+    val reduceMaxTokens: Int? = null,
+    val reduceMaxCompletionTokens: Int? = null,
+    val localOptions: DriftLocalOptions = DriftLocalOptions(),
+)
+
+/** Context budget for local actions in the DRIFT planner. */
+data class DriftLocalOptions(
+    @param:JsonProperty("local_search_text_unit_prop") val textUnitProp: Double = 0.9,
+    @param:JsonProperty("local_search_community_prop") val communityProp: Double = 0.1,
+    @param:JsonProperty("local_search_top_k_mapped_entities") val topKEntities: Int = 10,
+    @param:JsonProperty("local_search_top_k_relationships") val topKRelationships: Int = 10,
+    @param:JsonProperty("local_search_max_data_tokens") val maxContextTokens: Int = 12_000,
+    @param:JsonProperty("local_search_temperature") val temperature: Double = 0.0,
+    @param:JsonProperty("local_search_top_p") val topP: Double = 1.0,
+    @param:JsonProperty("local_search_llm_max_gen_tokens") val maxTokens: Int? = null,
+    @param:JsonProperty("local_search_llm_max_gen_completion_tokens") val maxCompletionTokens: Int? = null,
 )
 
 /**
@@ -176,7 +206,6 @@ object QueryConfigLoader {
     private const val DEFAULT_CHAT_ID = "default_chat_model"
     private const val DEFAULT_EMBEDDING_ID = "default_embedding_model"
     private val logger = KotlinLogging.logger {}
-
     private val mapper: ObjectMapper =
         YAMLMapper
             .builder(YAMLFactory())
@@ -187,11 +216,8 @@ object QueryConfigLoader {
     /**
      * Builds a QueryConfig for the given project root by loading and merging configuration from a settings file.
      *
-     * If a settings file is provided (via `configPath`) or found at `<root>/settings.yaml`, that file is parsed
-     * and used
-     * to populate index definitions, default model selections, prompts, and per-component search settings. If the file
-     * is missing or cannot be parsed, a sensible default configuration is returned based on `root` and any provided
-     * `overrideOutputDirs`.
+     * Searches the root for settings.yaml, settings.yml, or settings.json unless configPath is supplied.
+     * If no settings file is available, defaults are based on the root and the supplied output directories.
      *
      * @param root The filesystem root path for the project; used to resolve relative paths in the configuration.
      * @param configPath Optional explicit path to a settings file; when null the loader looks for
@@ -210,43 +236,57 @@ object QueryConfigLoader {
         overrideOutputDirs: List<Path> = emptyList(),
     ): QueryConfig {
         val resolvedRoot = root.toAbsolutePath().normalize()
-        val settingsPath = (configPath ?: resolvedRoot.resolve("settings.yaml")).toAbsolutePath().normalize()
+        val settingsPath = findSettings(resolvedRoot, configPath)
         val overrideDirs = overrideOutputDirs.map { it.toAbsolutePath().normalize() }
 
-        if (!Files.exists(settingsPath)) {
+        if (settingsPath == null) {
             val indexes = buildIndexConfigs(resolvedRoot, null, overrideDirs)
             return defaultConfig(resolvedRoot, indexes)
         }
 
-        val raw =
+        val (raw, driftLocal) =
             runCatching {
-                mapper.readValue(settingsPath.toFile(), RawConfig::class.java)
-            }.getOrElse { error ->
-                logger.warn { "Failed to parse $settingsPath ($error); using default outputs." }
-                val indexes = buildIndexConfigs(resolvedRoot, null, overrideDirs)
-                return defaultConfig(resolvedRoot, indexes)
+                val tree = mapper.readTree(settingsPath.toFile())
+                val driftNode = tree.get("drift_search")
+                val local = driftNode?.takeIf { it.isObject }?.let { mapper.treeToValue(it, DriftLocalOptions::class.java) }
+                mapper.treeToValue(tree, RawConfig::class.java) to (local ?: DriftLocalOptions())
+            }.getOrElse {
+                throw IllegalArgumentException("Failed to parse settings file: $settingsPath")
             }
 
         val configRoot = raw.rootDir?.let { resolvedRoot.resolve(it).normalize() } ?: resolvedRoot
         val indexes = buildIndexConfigs(configRoot, raw, overrideDirs)
 
-        val defaultChat = resolveModel(raw.models, DEFAULT_CHAT_ID)
-        val defaultEmbedding = resolveEmbedding(raw, DEFAULT_EMBEDDING_ID)
+        val completionModels = raw.models + raw.completionModels
+        val embeddingModels = raw.models + raw.embeddingModels
+        val defaultChatId = if (raw.completionModels.isEmpty()) DEFAULT_CHAT_ID else "default_completion_model"
+        val defaultChat = resolveModel(completionModels, null, defaultChatId)
+        val defaultEmbedding = resolveModel(embeddingModels, null, DEFAULT_EMBEDDING_ID)
+        val embeddingConfigs =
+            mapOf(
+                "basic" to raw.basicSearch?.embeddingModelId,
+                "local" to raw.localSearch?.embeddingModelId,
+                "global" to raw.globalSearch?.embeddingModelId,
+                "drift" to raw.driftSearch?.embeddingModelId,
+            ).mapNotNull { (mode, id) ->
+                resolveModel(embeddingModels, id, DEFAULT_EMBEDDING_ID)?.let { mode to it }
+            }.toMap()
 
         val basicPrompt = loadPrompt(configRoot, raw.basicSearch?.prompt, DEFAULT_BASIC_SEARCH_SYSTEM_PROMPT)
         val localPrompt = loadPrompt(configRoot, raw.localSearch?.prompt, DEFAULT_LOCAL_SEARCH_SYSTEM_PROMPT)
         val globalMapPrompt = loadPrompt(configRoot, raw.globalSearch?.mapPrompt, DEFAULT_MAP_SYSTEM_PROMPT)
         val globalReducePrompt = loadPrompt(configRoot, raw.globalSearch?.reducePrompt, DEFAULT_REDUCE_SYSTEM_PROMPT)
         val knowledgePrompt = raw.globalSearch?.knowledgePrompt?.let { loadPrompt(configRoot, it, DEFAULT_GENERAL_KNOWLEDGE_INSTRUCTION) }
-        val driftPrompt = loadPrompt(configRoot, raw.driftSearch?.prompt, DEFAULT_DRIFT_PRIMER_PROMPT)
+        val driftPrompt = loadPrompt(configRoot, raw.driftSearch?.prompt, DRIFT_LOCAL_SYSTEM_PROMPT)
+        val primerPrompt = loadPrompt(configRoot, raw.driftSearch?.primerPrompt, DEFAULT_DRIFT_PRIMER_PROMPT)
         val driftReducePrompt = loadPrompt(configRoot, raw.driftSearch?.reducePrompt, DEFAULT_DRIFT_REDUCE_PROMPT)
         val questionPrompt = loadPrompt(configRoot, raw.questionGenPrompt, QUESTION_SYSTEM_PROMPT)
 
         val basic =
             BasicSearchConfig(
                 prompt = basicPrompt,
-                chat = resolveModel(raw.models, raw.basicSearch?.chatModelId) ?: defaultChat,
-                embeddingModel = resolveEmbedding(raw, raw.basicSearch?.embeddingModelId) ?: defaultEmbedding,
+                chat = resolveModel(completionModels, raw.basicSearch?.chatModelId, defaultChatId),
+                embeddingModel = embeddingConfigs["basic"]?.model,
                 k = raw.basicSearch?.k ?: 10,
                 maxContextTokens = raw.basicSearch?.maxContextTokens ?: 12_000,
             )
@@ -254,8 +294,8 @@ object QueryConfigLoader {
         val local =
             LocalSearchConfig(
                 prompt = localPrompt,
-                chat = resolveModel(raw.models, raw.localSearch?.chatModelId) ?: defaultChat,
-                embeddingModel = resolveEmbedding(raw, raw.localSearch?.embeddingModelId) ?: defaultEmbedding,
+                chat = resolveModel(completionModels, raw.localSearch?.chatModelId, defaultChatId),
+                embeddingModel = embeddingConfigs["local"]?.model,
                 textUnitProp = raw.localSearch?.textUnitProp ?: 0.5,
                 communityProp = raw.localSearch?.communityProp ?: 0.15,
                 conversationHistoryMaxTurns = raw.localSearch?.conversationHistoryMaxTurns ?: 5,
@@ -278,9 +318,11 @@ object QueryConfigLoader {
                 mapPrompt = globalMapPrompt,
                 reducePrompt = globalReducePrompt,
                 knowledgePrompt = knowledgePrompt,
-                chat = resolveModel(raw.models, raw.globalSearch?.chatModelId) ?: defaultChat,
-                embeddingModel = resolveEmbedding(raw, raw.globalSearch?.embeddingModelId) ?: defaultEmbedding,
-                allowGeneralKnowledge = raw.globalSearch?.knowledgePrompt != null,
+                chat = resolveModel(completionModels, raw.globalSearch?.chatModelId, defaultChatId),
+                embeddingModel = embeddingConfigs["global"]?.model,
+                allowGeneralKnowledge =
+                    raw.globalSearch?.allowGeneralKnowledge
+                        ?: (raw.completionModels.isEmpty() && raw.globalSearch?.knowledgePrompt != null),
                 mapMaxLength = raw.globalSearch?.mapMaxLength ?: 1_000,
                 reduceMaxLength = raw.globalSearch?.reduceMaxLength ?: 2_000,
                 maxContextTokens = raw.globalSearch?.maxContextTokens ?: 12_000,
@@ -290,24 +332,62 @@ object QueryConfigLoader {
 
         val drift =
             DriftSearchConfig(
-                prompt = driftPrompt,
+                prompt = if (raw.driftSearch?.primerPrompt == null && "{community_reports}" in driftPrompt) driftPrompt else primerPrompt,
                 reducePrompt = driftReducePrompt,
-                chat = resolveModel(raw.models, raw.driftSearch?.chatModelId) ?: defaultChat,
-                embeddingModel = resolveEmbedding(raw, raw.driftSearch?.embeddingModelId) ?: defaultEmbedding,
+                chat = resolveModel(completionModels, raw.driftSearch?.chatModelId, defaultChatId),
+                embeddingModel = embeddingConfigs["drift"]?.model,
                 maxIterations = raw.driftSearch?.nDepth ?: 3,
+                primerReportLimit = raw.driftSearch?.primerReportLimit ?: 20,
+                localPrompt =
+                    if ("{community_reports}" in driftPrompt &&
+                        "{context_data}" !in driftPrompt
+                    ) {
+                        DRIFT_LOCAL_SYSTEM_PROMPT
+                    } else {
+                        driftPrompt
+                    },
+                primerFolds = raw.driftSearch?.primerFolds ?: 5,
+                concurrency = raw.driftSearch?.concurrency ?: 32,
+                dataMaxTokens = raw.driftSearch?.dataMaxTokens ?: 12_000,
+                primerMaxTokens = raw.driftSearch?.primerMaxTokens,
+                reduceTemperature = raw.driftSearch?.reduceTemperature ?: 0.0,
+                reduceMaxTokens = raw.driftSearch?.reduceMaxTokens,
+                reduceMaxCompletionTokens = raw.driftSearch?.reduceMaxCompletionTokens,
+                localOptions = driftLocal,
             )
 
         return QueryConfig(
             root = configRoot,
             indexes = indexes,
             defaultChatModel = defaultChat,
-            defaultEmbeddingModel = defaultEmbedding,
+            defaultEmbeddingModel = defaultEmbedding?.model,
             basic = basic,
             local = local,
             global = global,
             drift = drift,
             questionPrompt = questionPrompt,
+            embeddingConfigs = embeddingConfigs,
+            concurrentRequests = raw.concurrentRequests ?: 32,
+            remoteVectors = raw.vectorStore?.remote(configRoot),
         )
+    }
+
+    internal fun loadIndexModels(settingsPath: Path?): Triple<Map<String, QueryModelConfig>, QueryModelConfig?, QueryModelConfig?> {
+        if (settingsPath == null) return Triple(emptyMap(), null, null)
+        val raw = mapper.readValue(settingsPath.toFile(), RawConfig::class.java)
+        val completionModels = raw.models + raw.completionModels
+        val defaultId = if (raw.completionModels.isEmpty()) DEFAULT_CHAT_ID else "default_completion_model"
+        val chat =
+            mapOf(
+                "extract_graph" to raw.extractGraph?.completionModelId,
+                "extract_claims" to raw.extractClaims?.completionModelId,
+                "summarize_descriptions" to raw.summarizeDescriptions?.completionModelId,
+                "community_reports" to raw.communityReports?.completionModelId,
+            ).mapNotNull { (workflow, id) ->
+                resolveModel(completionModels, id, defaultId)?.let { workflow to it }
+            }.toMap()
+        val embedding = resolveModel(raw.models + raw.embeddingModels, raw.embedText?.embeddingModelId, DEFAULT_EMBEDDING_ID)
+        return Triple(chat, embedding, resolveModel(completionModels, null, defaultId))
     }
 
     /**
@@ -386,6 +466,7 @@ object QueryConfigLoader {
                     chat = defaultChat,
                     embeddingModel = defaultEmbedding,
                     maxIterations = 3,
+                    localPrompt = DRIFT_LOCAL_SYSTEM_PROMPT,
                 ),
             questionPrompt = QUESTION_SYSTEM_PROMPT,
         )
@@ -426,24 +507,58 @@ object QueryConfigLoader {
                 QueryIndexConfig(
                     name = sanitizeName(derivedName.ifBlank { "index${idx + 1}" }),
                     path = path.toAbsolutePath().normalize(),
+                    lanceStore = raw?.vectorStore?.resolve(configRoot)?.takeIf { overrideDirs.size == 1 },
                 )
             }
         }
 
         if (raw != null && raw.outputs.isNotEmpty()) {
             return raw.outputs.map { (name, storage) ->
-                QueryIndexConfig(
-                    name = sanitizeName(name),
-                    path = configRoot.resolve(storage.baseDir ?: "output").normalize(),
+                storage.resolve(
+                    configRoot,
+                    sanitizeName(name),
+                    raw.vectorStore?.resolve(configRoot)?.takeIf { raw.outputs.size == 1 },
                 )
             }
         }
 
-        raw?.output?.baseDir?.let { base ->
-            return listOf(QueryIndexConfig("output", configRoot.resolve(base).normalize()))
+        if (raw != null) {
+            val storage = raw.outputStorage ?: raw.output ?: RawStorageConfig()
+            return listOf(storage.resolve(configRoot, "output", raw.vectorStore?.resolve(configRoot)))
         }
 
         return listOf(QueryIndexConfig("output", configRoot.resolve("sample-index/output")))
+    }
+
+    private fun resolveModel(
+        models: Map<String, RawModelConfig>,
+        id: String?,
+        defaultId: String,
+    ): QueryModelConfig? {
+        val raw = models[id ?: defaultId]
+        require(id == null || raw != null) { "Unknown model ID: $id" }
+        if (raw == null) return null
+        val params =
+            ModelParams(
+                temperature = (raw.callArgs["temperature"] as? Number)?.toDouble() ?: raw.temperature,
+                topP = (raw.callArgs["top_p"] as? Number)?.toDouble() ?: raw.topP,
+                maxTokens = (raw.callArgs["max_tokens"] as? Number)?.toInt() ?: raw.maxTokens,
+            )
+        return QueryModelConfig(
+            model = raw.model,
+            params = params,
+            connection =
+                QueryModelConnection(
+                    provider = raw.provider,
+                    baseUrl = raw.apiBase,
+                    apiKey = raw.apiKey,
+                    apiVersion = raw.apiVersion,
+                    deployment = raw.deployment,
+                    authMethod = raw.authMethod,
+                    maxCompletionTokens = (raw.callArgs["max_completion_tokens"] as? Number)?.toInt() ?: raw.maxCompletionTokens,
+                    dimensions = (raw.callArgs["dimensions"] as? Number)?.toInt() ?: raw.dimensions,
+                ),
+        )
     }
 
     /**
@@ -509,10 +624,20 @@ object QueryConfigLoader {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class RawConfig(
+        @param:JsonProperty("concurrent_requests") val concurrentRequests: Int? = null,
         @param:JsonProperty("root_dir") val rootDir: String? = null,
         val output: RawStorageConfig? = null,
+        @param:JsonProperty("vector_store") val vectorStore: RawVectorStore? = null,
+        @param:JsonProperty("output_storage") val outputStorage: RawStorageConfig? = null,
         val outputs: Map<String, RawStorageConfig> = emptyMap(),
         val models: Map<String, RawModelConfig> = emptyMap(),
+        @param:JsonProperty("extract_graph") val extractGraph: RawIndexModels? = null,
+        @param:JsonProperty("extract_claims") val extractClaims: RawIndexModels? = null,
+        @param:JsonProperty("summarize_descriptions") val summarizeDescriptions: RawIndexModels? = null,
+        @param:JsonProperty("community_reports") val communityReports: RawIndexModels? = null,
+        @param:JsonProperty("embed_text") val embedText: RawIndexModels? = null,
+        @param:JsonProperty("completion_models") val completionModels: Map<String, RawModelConfig> = emptyMap(),
+        @param:JsonProperty("embedding_models") val embeddingModels: Map<String, RawModelConfig> = emptyMap(),
         @param:JsonProperty("basic_search") val basicSearch: RawBasicSearch? = null,
         @param:JsonProperty("local_search") val localSearch: RawLocalSearch? = null,
         @param:JsonProperty("global_search") val globalSearch: RawGlobalSearch? = null,
@@ -521,13 +646,108 @@ object QueryConfigLoader {
     )
 
     @JsonIgnoreProperties(ignoreUnknown = true)
+    private data class RawIndexModels(
+        @param:JsonProperty("completion_model_id") val completionModelId: String? = null,
+        @param:JsonProperty("embedding_model_id") val embeddingModelId: String? = null,
+    )
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class RawStorageConfig(
         @param:JsonProperty("base_dir") val baseDir: String? = null,
+        val type: String = "file",
+        @param:JsonProperty("connection_string") val connectionString: String? = null,
+        @param:JsonProperty("account_url") val accountUrl: String? = null,
+        @param:JsonProperty("container_name") val containerName: String? = null,
+    ) {
+        fun resolve(
+            root: Path,
+            name: String,
+            lanceStore: QueryLanceStore?,
+        ): QueryIndexConfig =
+            when (type) {
+                "file" -> {
+                    QueryIndexConfig(name, root.resolve(baseDir ?: "output").normalize(), lanceStore = lanceStore)
+                }
+
+                "blob" -> {
+                    QueryIndexConfig(
+                        name,
+                        root,
+                        QueryBlobStorage(
+                            connectionString,
+                            accountUrl,
+                            requireNotNull(containerName) { "Blob output storage requires container_name." },
+                            baseDir.orEmpty(),
+                            root,
+                        ),
+                        lanceStore,
+                    )
+                }
+
+                else -> {
+                    error("Unsupported query output storage type: $type. Use --data with a local copy.")
+                }
+            }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private data class RawVectorStore(
+        val type: String? = null,
+        val url: String? = null,
+        @param:JsonProperty("api_key") val apiKey: String? = null,
+        val audience: String? = null,
+        @param:JsonProperty("connection_string") val connectionString: String? = null,
+        @param:JsonProperty("database_name") val databaseName: String? = null,
+        @param:JsonProperty("db_uri") val dbUri: String? = null,
+        @param:JsonProperty("index_schema") val schemas: Map<String, RawVectorSchema> = emptyMap(),
+    ) {
+        private fun vectorSchemas(): Map<String, QueryVectorSchema> =
+            schemas.mapValues { (name, schema) -> QueryVectorSchema(schema.indexName ?: name, schema.idField, schema.vectorField) }
+
+        fun remote(root: Path): RemoteVectorConfig? {
+            if (type == "azure_ai_search" || type == "cosmosdb") {
+                return RemoteVectorConfig(type, url, apiKey, audience, connectionString, databaseName, vectorSchemas())
+            }
+            val uri = lanceUri(root) ?: return null
+            return RemoteVectorConfig("lancedb", uri, null, null, null, null, vectorSchemas())
+        }
+
+        private fun lanceUri(root: Path): String? {
+            if (type != "lancedb" || dbUri == null) return null
+            val uri = QueryEnvironment(root).expand(dbUri)
+            return uri.takeIf { it.substringBefore("://") in setOf("s3", "az", "abfs", "abfss", "gs") }
+        }
+
+        fun resolve(root: Path): QueryLanceStore? {
+            if (type != "lancedb" || lanceUri(root) != null) return null
+            val path = QueryEnvironment(root).expand(dbUri ?: "output/lancedb")
+            require(!path.contains("://") || path.startsWith("file:")) { "LanceDB queries require a local db_uri." }
+            val directory = if (path.startsWith("file:")) Path.of(java.net.URI.create(path)) else root.resolve(path)
+            return QueryLanceStore(
+                directory.normalize(),
+                vectorSchemas(),
+            )
+        }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private data class RawVectorSchema(
+        @param:JsonProperty("index_name") val indexName: String? = null,
+        @param:JsonProperty("id_field") val idField: String = "id",
+        @param:JsonProperty("vector_field") val vectorField: String = "vector",
     )
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class RawModelConfig(
         val model: String? = null,
+        @param:JsonProperty("model_provider") val provider: String = "openai",
+        @param:JsonProperty("api_base") val apiBase: String? = null,
+        @param:JsonProperty("api_key") val apiKey: String? = null,
+        @param:JsonProperty("api_version") val apiVersion: String? = null,
+        @param:JsonProperty("azure_deployment_name") val deployment: String? = null,
+        @param:JsonProperty("auth_method") val authMethod: String = "api_key",
+        @param:JsonProperty("call_args") val callArgs: Map<String, Any?> = emptyMap(),
+        val dimensions: Int? = null,
         val temperature: Double? = null,
         @param:JsonProperty("top_p") val topP: Double? = null,
         @param:JsonProperty("max_tokens") val maxTokens: Int? = null,
@@ -537,7 +757,7 @@ object QueryConfigLoader {
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class RawBasicSearch(
         val prompt: String? = null,
-        @param:JsonProperty("chat_model_id") val chatModelId: String? = null,
+        @param:JsonAlias("completion_model_id") @param:JsonProperty("chat_model_id") val chatModelId: String? = null,
         @param:JsonProperty("embedding_model_id") val embeddingModelId: String? = null,
         val k: Int? = null,
         @param:JsonProperty("max_context_tokens") val maxContextTokens: Int? = null,
@@ -546,7 +766,7 @@ object QueryConfigLoader {
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class RawLocalSearch(
         val prompt: String? = null,
-        @param:JsonProperty("chat_model_id") val chatModelId: String? = null,
+        @param:JsonAlias("completion_model_id") @param:JsonProperty("chat_model_id") val chatModelId: String? = null,
         @param:JsonProperty("embedding_model_id") val embeddingModelId: String? = null,
         @param:JsonProperty("text_unit_prop") val textUnitProp: Double? = null,
         @param:JsonProperty("community_prop") val communityProp: Double? = null,
@@ -558,10 +778,11 @@ object QueryConfigLoader {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class RawGlobalSearch(
+        @param:JsonProperty("allow_general_knowledge") val allowGeneralKnowledge: Boolean? = null,
         @param:JsonProperty("map_prompt") val mapPrompt: String? = null,
         @param:JsonProperty("reduce_prompt") val reducePrompt: String? = null,
         @param:JsonProperty("knowledge_prompt") val knowledgePrompt: String? = null,
-        @param:JsonProperty("chat_model_id") val chatModelId: String? = null,
+        @param:JsonAlias("completion_model_id") @param:JsonProperty("chat_model_id") val chatModelId: String? = null,
         @param:JsonProperty("embedding_model_id") val embeddingModelId: String? = null,
         @param:JsonProperty("map_max_length") val mapMaxLength: Int? = null,
         @param:JsonProperty("reduce_max_length") val reduceMaxLength: Int? = null,
@@ -576,9 +797,18 @@ object QueryConfigLoader {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class RawDriftSearch(
+        @param:JsonProperty("primer_llm_max_tokens") val primerMaxTokens: Int? = null,
+        @param:JsonProperty("reduce_temperature") val reduceTemperature: Double? = null,
+        @param:JsonProperty("reduce_max_tokens") val reduceMaxTokens: Int? = null,
+        @param:JsonProperty("reduce_max_completion_tokens") val reduceMaxCompletionTokens: Int? = null,
+        @param:JsonProperty("primer_folds") val primerFolds: Int? = null,
+        @param:JsonProperty("data_max_tokens") val dataMaxTokens: Int? = null,
+        val concurrency: Int? = null,
+        @param:JsonProperty("drift_k_followups") val primerReportLimit: Int? = null,
         val prompt: String? = null,
+        @param:JsonProperty("primer_prompt") val primerPrompt: String? = null,
         @param:JsonProperty("reduce_prompt") val reducePrompt: String? = null,
-        @param:JsonProperty("chat_model_id") val chatModelId: String? = null,
+        @param:JsonAlias("completion_model_id") @param:JsonProperty("chat_model_id") val chatModelId: String? = null,
         @param:JsonProperty("embedding_model_id") val embeddingModelId: String? = null,
         @param:JsonProperty("n_depth") val nDepth: Int? = null,
     )

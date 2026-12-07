@@ -4,6 +4,13 @@ package com.microsoft.graphrag.query
  * Captures callback events so streaming code paths can still surface context and response metadata.
  */
 class CollectingQueryCallbacks : QueryCallbacks {
+    var driftGraph: DriftGraph? = null
+        private set
+
+    override fun onDriftGraph(graph: DriftGraph) {
+        driftGraph = graph
+    }
+
     /**
      * Captured context records converted to immutable maps.
      */

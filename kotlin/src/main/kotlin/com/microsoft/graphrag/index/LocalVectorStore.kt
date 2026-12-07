@@ -19,7 +19,7 @@ import java.nio.file.Path
 class LocalVectorStore(
     private val path: Path,
     private val payloadOverride: Payload? = null,
-) {
+) : VectorSearch {
     private val json = Json { prettyPrint = true }
     private val logger = KotlinLogging.logger {}
 
@@ -65,9 +65,9 @@ class LocalVectorStore(
      * @return A list of pairs where each pair is the entity ID and its Euclidean distance to the query, ordered
      * from nearest to farthest.
      */
-    fun nearestEntities(
+    override fun nearestEntities(
         query: List<Double>,
-        limit: Int = 5,
+        limit: Int,
     ): List<Pair<String, Double>> {
         val payload = load() ?: return emptyList()
         return linearSearch(payload.entityEmbeddings.map { it.entityId to it.vector }, query, limit)
@@ -81,9 +81,9 @@ class LocalVectorStore(
      * @return A list of pairs where each pair contains a chunk ID and its distance to the query; pairs are
      * ordered from nearest to farthest.
      */
-    fun nearestTextChunks(
+    override fun nearestTextChunks(
         query: List<Double>,
-        limit: Int = 5,
+        limit: Int,
     ): List<Pair<String, Double>> {
         val payload = load() ?: return emptyList()
         return linearSearch(payload.textEmbeddings.map { it.chunkId to it.vector }, query, limit)
@@ -116,13 +116,18 @@ class LocalVectorStore(
         query: List<Double>,
         k: Int,
     ): List<Pair<String, Double>> {
-        if (embeddings.isEmpty() || query.isEmpty()) return emptyList()
-        val vectors = embeddings.map { it.second.toDoubleArray() }.toTypedArray()
-        val labels = embeddings.map { it.first }.toTypedArray()
+        if (k <= 0 || query.isEmpty() || query.any { !it.isFinite() }) return emptyList()
+        val compatible = embeddings.filter { (_, vector) -> vector.size == query.size && vector.all(Double::isFinite) }
+        if (compatible.isEmpty()) return emptyList()
+        val vectors = compatible.map { it.second.toDoubleArray() }.toTypedArray()
+        val labels = compatible.map { it.first }.toTypedArray()
         val search = LinearSearch(vectors, labels, EuclideanDistance())
         val q = query.toDoubleArray()
         val limit = k.coerceAtMost(vectors.size)
-        return search.search(q, limit).map { it.value to it.distance }
+        return search
+            .search(q, limit)
+            .map { it.value to it.distance }
+            .sortedWith(compareBy<Pair<String, Double>> { it.second }.thenBy { it.first })
     }
 }
 

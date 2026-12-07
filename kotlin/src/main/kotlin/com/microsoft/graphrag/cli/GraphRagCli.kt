@@ -1,7 +1,12 @@
 package com.microsoft.graphrag.cli
 
 import com.microsoft.graphrag.index.CommunityReport
-import com.microsoft.graphrag.index.defaultEmbeddingModel
+import com.microsoft.graphrag.index.DocumentChunker
+import com.microsoft.graphrag.index.IndexConfigLoader
+import com.microsoft.graphrag.index.PromptTuner
+import com.microsoft.graphrag.index.PromptTuningOptions
+import com.microsoft.graphrag.index.matchesInput
+import com.microsoft.graphrag.index.writeTunedPrompts
 import com.microsoft.graphrag.query.BasicQueryEngine
 import com.microsoft.graphrag.query.CollectingQueryCallbacks
 import com.microsoft.graphrag.query.DriftSearchEngine
@@ -10,16 +15,20 @@ import com.microsoft.graphrag.query.IndexLookup
 import com.microsoft.graphrag.query.LocalQueryEngine
 import com.microsoft.graphrag.query.ModelParams
 import com.microsoft.graphrag.query.QueryCallbacks
+import com.microsoft.graphrag.query.QueryConfig
 import com.microsoft.graphrag.query.QueryConfigLoader
 import com.microsoft.graphrag.query.QueryIndexLoader
 import com.microsoft.graphrag.query.QueryModelConfig
+import com.microsoft.graphrag.query.QueryModelFactory
 import com.microsoft.graphrag.query.QueryResult
-import dev.langchain4j.model.openai.OpenAiStreamingChatModel
+import com.microsoft.graphrag.query.RemoteVectorSearch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.runBlocking
 import picocli.CommandLine
 import picocli.CommandLine.Command
 import picocli.CommandLine.Option
+import picocli.CommandLine.Parameters
+import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.system.exitProcess
 
@@ -345,12 +354,32 @@ class PromptTuneCommand : Runnable {
     var output: Path = Path.of("prompts")
 
     override fun run() {
-        println(
-            "prompt-tune not yet implemented (root=$root, config=$config, selection=$selectionMethod, " +
-                "limit=$limit, k=$k, nSubsetMax=$nSubsetMax, maxTokens=$maxTokens, chunkSize=$chunkSize, " +
-                "overlap=$overlap, language=$language, discoverEntityTypes=$discoverEntityTypes, " +
-                "output=$output, verbose=$verbose, domain=$domain, minExamplesRequired=$minExamplesRequired)",
-        )
+        val project = IndexConfigLoader.load(root, config).graphConfig
+        val options =
+            PromptTuningOptions(
+                selectionMethod,
+                limit,
+                nSubsetMax,
+                k,
+                maxTokens,
+                minExamplesRequired,
+                domain,
+                language,
+                discoverEntityTypes,
+            )
+        val chunks = DocumentChunker(chunkSize, overlap, "o200k_base").loadAndChunk(project.inputDir, project::matchesInput)
+        val factory = QueryModelFactory(project.rootDir)
+        val chat by lazy { factory.synchronousChat(project.promptTuningModel ?: QueryModelConfig(null)) }
+        val tuner =
+            PromptTuner(
+                complete = { prompt -> chat.chat(prompt) },
+                embeddingModel = { factory.embedding(project.embeddingModel ?: QueryModelConfig(null)) },
+            )
+        if (verbose) println("Loaded ${chunks.size} chunks from ${project.inputDir} with selection method $selectionMethod.")
+        val prompts = tuner.generate(chunks, project.entityTypes, options)
+        val destination = project.rootDir.resolve(output).normalize()
+        writeTunedPrompts(destination, prompts)
+        println("Wrote ${prompts.keys.joinToString()} to $destination")
     }
 }
 
@@ -378,16 +407,18 @@ class QueryCommand : Runnable {
     @Option(
         names = ["-m", "--method"],
         description = ["Query algorithm to use (local, global, drift, basic)."],
-        required = true,
+        defaultValue = "global",
     )
-    lateinit var method: String
+    var method: String = "global"
 
     @Option(
         names = ["-q", "--query"],
-        description = ["Query to execute."],
-        required = true,
+        description = ["Query to execute. Can also be supplied as a positional argument."],
     )
     lateinit var query: String
+
+    @Parameters(index = "0", arity = "0..1", paramLabel = "QUERY", description = ["Query to execute."])
+    private var positionalQuery: String? = null
 
     @Option(
         names = ["-c", "--config"],
@@ -433,9 +464,9 @@ class QueryCommand : Runnable {
     @Option(
         names = ["--response-type"],
         description = ["Desired response format (e.g. 'JSON response (response, score, follow_up_queries)')."],
-        defaultValue = "JSON response (response, score, follow_up_queries)",
+        defaultValue = "Multiple Paragraphs",
     )
-    var responseType: String = "JSON response (response, score, follow_up_queries)"
+    var responseType: String = "Multiple Paragraphs"
 
     @Option(
         names = ["--streaming"],
@@ -447,9 +478,12 @@ class QueryCommand : Runnable {
 
     @Option(
         names = ["--drift-query"],
-        description = ["Override the global query used when running drift/local searches."],
+        description = ["Supply a DRIFT follow-up query in place of generated actions, or the overarching question for Local search."],
     )
     var driftQuery: String? = null
+
+    @Option(names = ["--drift-graph"], description = ["Write the DRIFT exploration graph as JSON."])
+    var driftGraphOutput: Path? = null
 
     /**
      * Execute the CLI "query" command: load configuration and index data, build models and engines,
@@ -459,49 +493,106 @@ class QueryCommand : Runnable {
      * selects and runs the appropriate query engine, enriches context records with index names, and outputs
      * the final answer and (when verbose) context details.
      *
-     * @throws IllegalStateException if the OPENAI_API_KEY environment variable is not set.
+     * @throws IllegalStateException if a selected model has no API key.
      * @throws CommandLine.ParameterException if the selected query method is unsupported.
      */
     @Suppress("LongMethod", "CyclomaticComplexMethod")
     override fun run() {
+        val query = inputQuery()
         val selectedMethod = method.lowercase()
-
-        val overrideOutputs = data.map { it.toAbsolutePath().normalize() }
-        val queryConfig = QueryConfigLoader.load(root, config, overrideOutputs)
-        val indexData = QueryIndexLoader(queryConfig.indexes).load()
-
-        val apiKey = System.getenv("OPENAI_API_KEY") ?: error("OPENAI_API_KEY environment variable is required for querying.")
-        val defaultChat = queryConfig.defaultChatModel ?: QueryModelConfig("gpt-4o-mini")
-        val defaultEmbeddingName = queryConfig.defaultEmbeddingModel ?: "text-embedding-3-small"
-
-        fun buildStreamingModel(modelConfig: QueryModelConfig?): OpenAiStreamingChatModel {
-            val name = modelConfig?.model ?: defaultChat.model ?: "gpt-4o-mini"
-            val params = modelConfig?.params ?: defaultChat.params
-            val builder =
-                OpenAiStreamingChatModel
-                    .builder()
-                    .apiKey(apiKey)
-                    .modelName(name)
-            params.temperature?.let { builder.temperature(it) }
-            params.topP?.let { builder.topP(it) }
-            params.maxTokens?.let { builder.maxTokens(it) }
-            return builder.build()
+        if (selectedMethod !in setOf("basic", "local", "global", "drift")) {
+            throw CommandLine.ParameterException(CommandLine(this), "Unsupported query method: $method")
         }
 
-        fun buildEmbeddingModel(name: String?): dev.langchain4j.model.embedding.EmbeddingModel =
-            defaultEmbeddingModel(apiKey, name ?: defaultEmbeddingName)
+        require(driftGraphOutput == null || selectedMethod == "drift") { "--drift-graph is only valid for DRIFT search." }
+        val overrideOutputs = data.map { it.toAbsolutePath().normalize() }
+        val queryConfig = QueryConfigLoader.load(root, config, overrideOutputs)
+        val remote = queryConfig.remoteVectors?.takeIf { selectedMethod != "global" }
+        if (remote == null) {
+            runQuery(query, selectedMethod, queryConfig, null)
+        } else {
+            remote.open(queryConfig.root).use { runQuery(query, selectedMethod, queryConfig, it) }
+        }
+    }
+
+    internal fun inputQuery(): String {
+        val positional = positionalQuery
+        if (positional != null && this::query.isInitialized) {
+            throw CommandLine.ParameterException(CommandLine(this), "Supply QUERY or --query once.")
+        }
+        return positional ?: if (this::query.isInitialized) {
+            query
+        } else {
+            throw CommandLine.ParameterException(CommandLine(this), "Missing QUERY or --query.")
+        }
+    }
+
+    @Suppress("LongMethod", "CyclomaticComplexMethod")
+    private fun runQuery(
+        query: String,
+        selectedMethod: String,
+        queryConfig: QueryConfig,
+        remote: RemoteVectorSearch?,
+    ) {
+        val indexData = QueryIndexLoader(queryConfig.indexes).load(includeVectors = selectedMethod != "global" && remote == null)
+        require(remote == null || indexData.indexLookup.indexNames.size == 1) {
+            "A remote vector configuration applies to one graph index. Select one index with --data."
+        }
+        val vectors = remote ?: indexData.vectorStore
+
+        val modelFactory = QueryModelFactory(queryConfig.root)
+        val defaultChat = queryConfig.defaultChatModel ?: QueryModelConfig("gpt-4o-mini")
+
+        fun buildStreamingModel(modelConfig: QueryModelConfig?) = modelFactory.chat(modelConfig ?: defaultChat)
+
+        fun buildEmbeddingModel(mode: String) =
+            modelFactory.embedding(queryConfig.embeddingConfigs[mode] ?: QueryModelConfig(queryConfig.defaultEmbeddingModel))
 
         val callbacks = CollectingQueryCallbacks()
         val callbackList: List<QueryCallbacks> = listOf(callbacks)
-        val filteredReports = filterCommunityReports(indexData.communityReports, indexData.communityHierarchy, communityLevel)
+        val reportsWithinLevel =
+            filterCommunityReports(indexData.communityReports, indexData.communityHierarchy, communityLevel)
+        val eligibleCommunities = reportsWithinLevel.mapTo(hashSetOf()) { it.communityId }
+        val deepestCommunities =
+            indexData.communities
+                .filter { it.communityId in eligibleCommunities }
+                .groupingBy { it.entityId }
+                .fold(-1) { highest, item -> maxOf(highest, item.communityId) }
+                .values
+                .toSet()
+        val filteredReports =
+            reportsWithinLevel.filter { deepestCommunities.isEmpty() || it.communityId in deepestCommunities }
 
-        fun createLocalEngine(callbacks: List<QueryCallbacks>): LocalQueryEngine {
-            val modelConfig = queryConfig.local.chat ?: defaultChat
-            val localParams = modelConfig.params
+        fun createLocalEngine(
+            callbacks: List<QueryCallbacks>,
+            mode: String = "local",
+        ): LocalQueryEngine {
+            val drift = queryConfig.drift.takeIf { mode == "drift" }
+            val options = drift?.localOptions
+            val modelConfig = (if (drift == null) queryConfig.local.chat else drift.chat) ?: defaultChat
+            val localParams =
+                if (options == null) {
+                    modelConfig.params
+                } else {
+                    modelConfig.params.copy(
+                        temperature = options.temperature,
+                        topP = options.topP,
+                        maxTokens = options.maxTokens,
+                        jsonResponse = true,
+                    )
+                }
+            val connection =
+                if (options == null) {
+                    modelConfig.connection
+                } else {
+                    modelConfig.connection.copy(
+                        maxCompletionTokens = options.maxCompletionTokens,
+                    )
+                }
             return LocalQueryEngine(
-                streamingModel = buildStreamingModel(modelConfig),
-                embeddingModel = buildEmbeddingModel(queryConfig.local.embeddingModel),
-                vectorStore = indexData.vectorStore,
+                streamingModel = buildStreamingModel(modelConfig.copy(params = localParams, connection = connection)),
+                embeddingModel = buildEmbeddingModel(mode),
+                vectorStore = vectors,
                 textUnits = indexData.textUnits,
                 textEmbeddings = indexData.textEmbeddings,
                 entities = indexData.entities,
@@ -511,13 +602,14 @@ class QueryCommand : Runnable {
                 covariates = indexData.covariates,
                 communities = indexData.communities,
                 communityReports = filteredReports,
-                modelParams = localParams.copy(jsonResponse = localParams.jsonResponse),
-                topKEntities = queryConfig.local.topKEntities,
-                topKRelationships = queryConfig.local.topKRelationships,
-                maxContextTokens = queryConfig.local.maxContextTokens,
-                systemPrompt = queryConfig.local.prompt,
-                textUnitProp = queryConfig.local.textUnitProp,
-                communityProp = queryConfig.local.communityProp,
+                modelParams = localParams,
+                topKEntities = options?.topKEntities ?: queryConfig.local.topKEntities,
+                topKRelationships = options?.topKRelationships ?: queryConfig.local.topKRelationships,
+                maxContextTokens = options?.maxContextTokens ?: queryConfig.local.maxContextTokens,
+                systemPrompt =
+                    drift?.localPrompt ?: queryConfig.local.prompt,
+                textUnitProp = options?.textUnitProp ?: queryConfig.local.textUnitProp,
+                communityProp = options?.communityProp ?: queryConfig.local.communityProp,
                 conversationHistoryMaxTurns = queryConfig.local.conversationHistoryMaxTurns,
                 callbacks = callbacks,
             )
@@ -532,11 +624,20 @@ class QueryCommand : Runnable {
             val baseParams = modelConfig.params
             val mapParams = mapParamsOverride ?: baseParams.copy(jsonResponse = true)
             val reduceParams = reduceParamsOverride ?: baseParams.copy(jsonResponse = false)
+            val memberships = indexData.communities.groupBy { it.entityId }
+            val communityTextUnits = mutableMapOf<Int, MutableSet<String>>()
+            for (entity in indexData.entities) {
+                val communityIds = entity.communityIds.ifEmpty { memberships[entity.id].orEmpty().map { it.communityId } }
+                for (id in communityIds) {
+                    communityTextUnits.getOrPut(id) { hashSetOf() }.addAll(entity.textUnitIds)
+                }
+            }
+            val weights = communityTextUnits.mapValues { it.value.size }
             return GlobalSearchEngine(
                 streamingModel = buildStreamingModel(modelConfig),
-                communityReports = filteredReports,
+                communityReports = if (dynamicCommunitySelection) reportsWithinLevel else filteredReports,
                 communityHierarchy = indexData.communityHierarchy,
-                communityLevel = communityLevel,
+                communityLevel = communityLevel.takeIf { dynamicCommunitySelection && it >= 0 },
                 dynamicCommunitySelection = dynamicCommunitySelection,
                 dynamicThreshold = queryConfig.global.dynamic.threshold,
                 dynamicKeepParent = queryConfig.global.dynamic.keepParent,
@@ -555,8 +656,10 @@ class QueryCommand : Runnable {
                 reduceMaxLength = queryConfig.global.reduceMaxLength,
                 maxContextTokens = queryConfig.global.maxContextTokens,
                 maxDataTokens = queryConfig.global.dataMaxTokens,
-                mapParams = mapParams,
-                reduceParams = reduceParams,
+                concurrentRequests = queryConfig.concurrentRequests,
+                communityWeights = weights,
+                mapModel = buildStreamingModel(modelConfig.copy(params = mapParams)),
+                reduceModel = buildStreamingModel(modelConfig.copy(params = reduceParams)),
             )
         }
 
@@ -568,8 +671,8 @@ class QueryCommand : Runnable {
                         val engine =
                             BasicQueryEngine(
                                 streamingModel = buildStreamingModel(modelConfig),
-                                embeddingModel = buildEmbeddingModel(queryConfig.basic.embeddingModel),
-                                vectorStore = indexData.vectorStore,
+                                embeddingModel = buildEmbeddingModel("basic"),
+                                vectorStore = vectors,
                                 textUnits = indexData.textUnits,
                                 textEmbeddings = indexData.textEmbeddings,
                                 topK = queryConfig.basic.k,
@@ -651,51 +754,84 @@ class QueryCommand : Runnable {
                     runBlocking {
                         val driftCallbacks = CollectingQueryCallbacks()
                         val driftCallbackList: List<QueryCallbacks> = listOf(driftCallbacks)
-                        val localEngine = createLocalEngine(driftCallbackList)
-                        val globalEngine = createGlobalEngine(driftCallbackList)
-                        val driftModel = queryConfig.drift.chat ?: defaultChat
+                        val localEngine = createLocalEngine(driftCallbackList, mode = "drift")
+                        val drift = queryConfig.drift
+                        val driftModel = drift.chat ?: defaultChat
+                        val primerModel =
+                            drift.primerMaxTokens?.let { cap ->
+                                driftModel.copy(
+                                    params = driftModel.params.copy(maxTokens = cap),
+                                    connection = driftModel.connection.copy(maxCompletionTokens = null),
+                                )
+                            } ?: driftModel
+                        val reduceModel =
+                            driftModel.copy(
+                                params =
+                                    driftModel.params.copy(
+                                        temperature = drift.reduceTemperature,
+                                        maxTokens = drift.reduceMaxTokens,
+                                        jsonResponse = false,
+                                    ),
+                                connection = driftModel.connection.copy(maxCompletionTokens = drift.reduceMaxCompletionTokens),
+                            )
                         val engine =
                             DriftSearchEngine(
                                 streamingModel = buildStreamingModel(driftModel),
                                 communityReports = filteredReports,
-                                globalSearchEngine = globalEngine,
                                 localQueryEngine = localEngine,
                                 primerSystemPrompt = queryConfig.drift.prompt,
                                 reduceSystemPrompt = queryConfig.drift.reducePrompt,
+                                responseType = responseType,
                                 callbacks = driftCallbackList,
                                 maxIterations = queryConfig.drift.maxIterations,
+                                reportEmbeddings = indexData.communityReportEmbeddings.associate { it.communityId to it.vector },
+                                embeddingModel = buildEmbeddingModel("drift"),
+                                primerReportLimit = queryConfig.drift.primerReportLimit,
+                                primerFolds = queryConfig.drift.primerFolds,
+                                concurrency = queryConfig.drift.concurrency,
+                                maxDataTokens = drift.dataMaxTokens,
+                                primerModel = modelFactory.chat(primerModel, DriftSearchEngine.PRIMER_RESPONSE_FORMAT),
+                                reduceModel = buildStreamingModel(reduceModel),
+                                reportVectorSearch = remote?.let { store -> store::nearestReports },
                             )
-                        if (streaming) {
-                            val builder = StringBuilder()
-                            engine.streamSearch(query, followUpQueries = driftQuery?.let { listOf(it) } ?: emptyList()).collect { partial ->
-                                print(partial)
-                                builder.append(partial)
-                            }
-                            QueryResult(
-                                answer = builder.toString(),
-                                context = emptyList(),
-                                contextRecords = driftCallbacks.contextRecords,
-                                contextText = driftCallbacks.reduceContext,
-                            )
-                        } else {
-                            val driftResult =
-                                engine.search(
-                                    question = query,
-                                    followUpQueries = driftQuery?.let { listOf(it) } ?: emptyList(),
+                        val followUps = listOfNotNull(driftQuery)
+                        val result =
+                            if (streaming) {
+                                val builder = StringBuilder()
+                                engine.streamSearch(query, followUpQueries = followUps).collect { partial ->
+                                    print(partial)
+                                    builder.append(partial)
+                                }
+                                QueryResult(
+                                    answer = builder.toString(),
+                                    context = emptyList(),
+                                    contextRecords = driftCallbacks.contextRecords,
+                                    contextText = driftCallbacks.reduceContext,
                                 )
-                            QueryResult(
-                                answer = driftResult.answer,
-                                context = emptyList(),
-                                contextRecords = driftCallbacks.contextRecords,
-                                contextText = driftCallbacks.reduceContext,
-                                llmCalls = driftResult.llmCalls,
-                                promptTokens = driftResult.promptTokens,
-                                outputTokens = driftResult.outputTokens,
-                                llmCallsCategories = driftResult.llmCallsCategories,
-                                promptTokensCategories = driftResult.promptTokensCategories,
-                                outputTokensCategories = driftResult.outputTokensCategories,
-                            )
+                            } else {
+                                val driftResult =
+                                    engine.search(
+                                        question = query,
+                                        followUpQueries = followUps,
+                                    )
+                                QueryResult(
+                                    answer = driftResult.answer,
+                                    context = emptyList(),
+                                    contextRecords = driftResult.contextRecords,
+                                    contextText = driftResult.contextText,
+                                    llmCalls = driftResult.llmCalls,
+                                    promptTokens = driftResult.promptTokens,
+                                    outputTokens = driftResult.outputTokens,
+                                    llmCallsCategories = driftResult.llmCallsCategories,
+                                    promptTokensCategories = driftResult.promptTokensCategories,
+                                    outputTokensCategories = driftResult.outputTokensCategories,
+                                )
+                            }
+                        driftGraphOutput?.let { output ->
+                            val graph = checkNotNull(driftCallbacks.driftGraph) { "DRIFT did not return an exploration graph." }
+                            Files.writeString(output, graph.toJson())
                         }
+                        result
                     }
                 }
 
@@ -773,6 +909,7 @@ class QueryCommand : Runnable {
         fun findIndex(record: Map<String, String>): String? {
             val candidates =
                 listOf(
+                    record["source_id"],
                     record["id"],
                     record["entity"],
                     record["entity_id"],
@@ -809,7 +946,7 @@ class QueryCommand : Runnable {
      * terminates traversal.
      * @param level The target depth (0 = root). If `null` or negative, or if `hierarchy` is empty, the original
      * `reports` list is returned unchanged.
-     * @return A list of `CommunityReport` instances whose community depth equals `level`.
+     * @return A list of `CommunityReport` instances whose community depth is at most `level`.
      */
     @Suppress("ReturnCount", "LoopWithTooManyJumpStatements")
     private fun filterCommunityReports(
@@ -837,7 +974,7 @@ class QueryCommand : Runnable {
             return d
         }
 
-        return reports.filter { depth(it.communityId) == level }
+        return reports.filter { depth(it.communityId) <= level }
     }
 }
 

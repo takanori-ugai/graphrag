@@ -4,6 +4,9 @@ package com.microsoft.graphrag.query
  * Callback hooks to mirror Python QueryCallbacks behaviour.
  */
 interface QueryCallbacks {
+    /** Provides the completed exploration graph before DRIFT reduction. */
+    fun onDriftGraph(graph: DriftGraph) {}
+
     /**
      * Invoked when context information for a query is available.
      *

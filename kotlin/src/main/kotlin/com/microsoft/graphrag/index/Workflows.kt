@@ -2,41 +2,34 @@
 
 package com.microsoft.graphrag.index
 
-import dev.langchain4j.model.chat.Capability.RESPONSE_FORMAT_JSON_SCHEMA
+import com.microsoft.graphrag.query.QueryModelConfig
+import com.microsoft.graphrag.query.QueryModelFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import java.nio.file.Path
 import java.time.Instant
 
-/**
- * Realistic workflow skeleton: load documents, chunk, extract entities/relationships with LLM,
- * embed text/entities, build graph, write parquet outputs. Community steps remain TODO.
- *
- * Creates the default ordered pipeline for the graph-based RAG index workflow.
- *
- * This function ensures the OpenAI API key is initialized before constructing the pipeline.
- *
- * @return A Pipeline composed of the following ordered steps:
- *   "load_input_documents", "extract_graph", "extract_claims", "summarize_descriptions",
- *   "embed_text", "embed_graph", "build_graph", "community_detection",
- *   "community_reports", and "write_outputs".
- */
-fun defaultPipeline(): Pipeline {
-    validateApiKey()
-    return SimplePipeline(
-        listOf(
-            "load_input_documents" to ::loadInputDocuments,
-            "extract_graph" to ::extractGraph,
-            "extract_claims" to ::extractClaims,
-            "summarize_descriptions" to ::summarizeDescriptions,
-            "embed_text" to ::embedText,
-            "embed_graph" to ::embedGraph,
-            "build_graph" to ::buildGraph,
-            "community_detection" to ::communityDetection,
-            "community_reports" to ::communityReports,
-            "write_outputs" to ::writeOutputs,
-        ),
-    )
+/** Builds the standard or English NLP indexing workflow. */
+fun defaultPipeline(fast: Boolean = false): Pipeline {
+    val steps = mutableListOf<Pair<String, WorkflowFunction>>()
+    steps += "load_input_documents" to { config, context -> loadInputDocuments(config, context, fast) }
+    if (fast) {
+        steps += "extract_graph_nlp" to ::extractFastGraph
+    } else {
+        steps += "extract_graph" to ::extractGraph
+        steps += "extract_claims" to ::extractClaims
+    }
+    steps += "merge_index" to { config, context -> mergeIndex(config, context, fast) }
+    if (!fast) steps += "summarize_descriptions" to ::summarizeDescriptions
+    steps += "finalize_graph" to { _, context -> finalizeIndexGraph(context) }
+    steps += "embed_text" to ::embedText
+    steps += "embed_graph" to ::embedGraph
+    steps += "build_graph" to ::buildGraph
+    steps += "community_detection" to ::communityDetection
+    steps += "community_reports" to { config, context -> communityReports(config, context, fast) }
+    steps += "write_outputs" to ::writeOutputs
+    return SimplePipeline(steps)
 }
 
 private val prettyJson = Json { prettyPrint = true }
@@ -46,21 +39,11 @@ private inline fun <reified T> stateList(
     key: String,
 ): List<T> = (state[key] as? List<*>)?.filterIsInstance<T>().orEmpty()
 
-/**
- * Forces early validation of the OpenAI API key.
- *
- * Triggers initialization of the shared API key so the application fails fast when OPENAI_API_KEY is missing.
- *
- * @throws IllegalStateException if OPENAI_API_KEY is not set.
- */
-private fun validateApiKey() {
-    // Force initialization to fail fast if OPENAI_API_KEY is missing.
-    openAiApiKey
-}
+private fun GraphRagConfig.chat(workflow: String) =
+    QueryModelFactory(rootDir).synchronousChat(completionModels[workflow] ?: QueryModelConfig(null))
 
-private val openAiApiKey: String by lazy { defaultApiKey() }
-
-private val sharedChatModel: dev.langchain4j.model.openai.OpenAiChatModel by lazy { defaultChatModel() }
+private fun GraphRagConfig.embedder() =
+    EmbedWorkflow(QueryModelFactory(rootDir).embedding(embeddingModel ?: QueryModelConfig(null)), strict = true)
 
 /**
  * Loads documents from the configured input directory, splits them into chunks, and records the results in the
@@ -77,13 +60,102 @@ private val sharedChatModel: dev.langchain4j.model.openai.OpenAiChatModel by laz
 private suspend fun loadInputDocuments(
     config: GraphRagConfig,
     context: PipelineRunContext,
+    fast: Boolean,
 ): WorkflowResult {
-    val chunker = DocumentChunker()
-    val chunks = chunker.loadAndChunk(config.inputDir)
+    val previous = context.previousState
+    val method = if (fast) "fast" else "standard"
+    if (previous != null) {
+        val previousMethod = previous.getTypedValue<String>("index_method") ?: "standard"
+        require(previousMethod == method) {
+            "The current index uses $previousMethod. Use the matching update method or rebuild with $method."
+        }
+    }
+    context.state["index_method"] = method
+    val chunker = config.chunker
+    val priorDocuments = previous?.getList<IndexDocument>("documents").orEmpty()
+    val priorUnits = previous?.getList<TextUnit>("text_units").orEmpty()
+    val knownSources =
+        (priorDocuments.map { it.source } + priorUnits.map { it.sourcePath }).mapTo(hashSetOf(), ::sourceIdentity)
+    val documents = mutableListOf<IndexDocument>()
+    val chunks =
+        context.preloadedChunks?.filter { sourceIdentity(it.sourcePath) !in knownSources }
+            ?: chunker.loadAndChunk(
+                config.inputDir,
+                { path -> sourceIdentity(path.toString()) !in knownSources && config.matchesInput(path) },
+                documents::add,
+            )
+    if (context.preloadedChunks != null) {
+        documents += chunks.groupBy { it.sourcePath }.map { (source, rows) -> IndexDocument(source, rows.joinToString("\n") { it.text }) }
+    }
+    if (previous != null && documents.isEmpty() && chunks.isEmpty()) return WorkflowResult(result = "No new documents", stop = true)
+    context.state["documents"] = priorDocuments + documents
     context.state["chunks"] = chunks
     context.state["text_units"] = chunker.toTextUnits(chunks)
     context.outputStorage.set("documents_loaded.txt", "Loaded ${chunks.size} chunks at ${Instant.now()}")
     return WorkflowResult(result = "documents")
+}
+
+internal fun GraphRagConfig.matchesInput(path: Path): Boolean = filePattern?.containsMatchIn(inputDir.relativize(path).toString()) ?: true
+
+private fun sourceIdentity(path: String): Path = Path.of(path).toAbsolutePath().normalize()
+
+private suspend fun extractFastGraph(
+    config: GraphRagConfig,
+    context: PipelineRunContext,
+): WorkflowResult {
+    val result = FastGraphExtraction(config.fastGraph.analyzer).extract(context.state.getList("text_units"))
+    context.state["entities"] = result.entities
+    context.state["relationships"] = result.relationships
+    return WorkflowResult(result = "NLP graph")
+}
+
+private fun mergeIndex(
+    config: GraphRagConfig,
+    context: PipelineRunContext,
+    fast: Boolean,
+): WorkflowResult {
+    val state = context.state
+    val previous = context.previousState.orEmpty()
+    val newUnits = state.getList<TextUnit>("text_units")
+    val unitsByChunk = newUnits.associate { it.chunkId to it.id }
+
+    fun provenance(chunkIds: String) = chunkIds.split(",").mapNotNull { unitsByChunk[it.trim()] }
+    val delta =
+        GraphExtractResult(
+            state.getList<Entity>("entities").map {
+                it.copy(textUnitIds = (it.textUnitIds + provenance(it.sourceChunkId)).distinct())
+            },
+            state.getList<Relationship>("relationships").map {
+                it.copy(textUnitIds = (it.textUnitIds + provenance(it.sourceChunkId)).distinct())
+            },
+        )
+    val merged =
+        mergeGraph(
+            GraphExtractResult(
+                if ("raw_entities" in previous) previous.getList("raw_entities") else previous.getList("entities"),
+                if ("raw_relationships" in previous) previous.getList("raw_relationships") else previous.getList("relationships"),
+            ),
+            delta,
+        )
+    val weights =
+        if (fast && config.fastGraph.normalizeWeights) {
+            normalizeCoOccurrenceWeights(merged.entities, merged.relationships)
+        } else {
+            merged.relationships
+        }
+    val weighted =
+        merged.copy(
+            entities = if (fast) merged.entities.map { it.copy(rank = it.textUnitIds.size.toDouble()) } else merged.entities,
+            relationships = weights,
+        )
+    val finalGraph = if (fast) config.pruneGraph?.apply(weighted) ?: weighted else weighted
+    state["raw_entities"] = merged.entities
+    state["entities"] = finalGraph.entities
+    state["raw_relationships"] = merged.relationships
+    state["relationships"] = finalGraph.relationships
+    state["text_units"] = previous.getList<TextUnit>("text_units") + newUnits
+    state["claims"] = (previous.getList<Claim>("claims") + state.getList<Claim>("claims")).distinct()
+    return WorkflowResult(result = "merged graph")
 }
 
 /**
@@ -101,10 +173,10 @@ private suspend fun extractGraph(
     context: PipelineRunContext,
 ): WorkflowResult {
     val chunks = stateList<DocumentChunk>(context.state, "chunks")
-    val chatModel = sharedChatModel
+    val chatModel = config.chat("extract_graph")
 
-    val extractor = ExtractGraphWorkflow(chatModel)
-    val result = extractor.extract(chunks)
+    val extractor = ExtractGraphWorkflow(chatModel, config.prompts, strict = true)
+    val result = extractor.extract(chunks, config.entityTypes, config.maxGraphGleanings)
     context.state["entities"] = result.entities
     context.state["relationships"] = result.relationships
     context.outputStorage.set(
@@ -130,8 +202,12 @@ private suspend fun extractClaims(
     context: PipelineRunContext,
 ): WorkflowResult {
     val chunks = stateList<DocumentChunk>(context.state, "chunks")
-    val chatModel = sharedChatModel
-    val claimsWorkflow = ClaimsWorkflow(chatModel)
+    if (!config.extractClaims) {
+        context.state.remove("claims")
+        return WorkflowResult(result = "claims disabled")
+    }
+    val chatModel = config.chat("extract_claims")
+    val claimsWorkflow = ClaimsWorkflow(chatModel, config.prompts, strict = true)
     val claims = claimsWorkflow.extractClaims(chunks)
     context.state["claims"] = claims
     context.outputStorage.set(
@@ -155,15 +231,23 @@ private suspend fun embedText(
     config: GraphRagConfig,
     context: PipelineRunContext,
 ): WorkflowResult {
+    if ("text_unit_text" !in config.embeddingNames) {
+        context.state.remove("text_embeddings")
+        return WorkflowResult(result = "text_unit_text embeddings disabled")
+    }
     val chunks = stateList<DocumentChunk>(context.state, "chunks")
-    val embedder = EmbedWorkflow(defaultEmbeddingModel(openAiApiKey))
+    val embedder = config.embedder()
     val textEmbeddings =
         embedder.embedChunks(
             chunks,
             progress = { context.callbacks.progress(it) },
             description = "Text embedding progress: ",
         )
-    context.state["text_embeddings"] = textEmbeddings
+    val previousEmbeddings = context.previousState?.getList<TextEmbedding>("text_embeddings").orEmpty()
+    val retained = (previousEmbeddings + textEmbeddings).associateBy { it.chunkId }
+    val missing = context.state.getList<TextUnit>("text_units").filter { it.chunkId !in retained }
+    val backfilled = embedder.embedChunks(missing.map { DocumentChunk(it.chunkId, it.sourcePath, it.text) })
+    context.state["text_embeddings"] = retained.values.toList() + backfilled
     context.outputStorage.set(
         "text_embeddings.txt",
         "Text embeddings generated for ${textEmbeddings.size} chunks at ${Instant.now()}",
@@ -184,8 +268,16 @@ private suspend fun embedGraph(
     config: GraphRagConfig,
     context: PipelineRunContext,
 ): WorkflowResult {
-    val entities = stateList<Entity>(context.state, "entities")
-    val embedder = EmbedWorkflow(defaultEmbeddingModel(openAiApiKey))
+    if ("entity_description" !in config.embeddingNames) {
+        context.state.remove("entity_embeddings")
+        return WorkflowResult(result = "entity_description embeddings disabled")
+    }
+    val summaries = stateList<EntitySummary>(context.state, "entity_summaries").associate { it.entityId to it.summary }
+    val entities =
+        stateList<Entity>(context.state, "entities").map { entity ->
+            entity.copy(description = summaries[entity.id]?.takeIf(String::isNotBlank) ?: entity.description)
+        }
+    val embedder = config.embedder()
     val entityEmbeddings =
         embedder.embedEntities(
             entities,
@@ -218,11 +310,20 @@ private suspend fun summarizeDescriptions(
 ): WorkflowResult {
     val entities = stateList<Entity>(context.state, "entities")
     val relationships = stateList<Relationship>(context.state, "relationships")
-    val chatModel = sharedChatModel
-    val summarizer = SummarizeDescriptionsWorkflow(chatModel)
+    val chatModel = config.chat("summarize_descriptions")
+    val summarizer =
+        SummarizeDescriptionsWorkflow(
+            chatModel,
+            config.prompts,
+            config.summaryMaxLength,
+            config.summaryMaxInputTokens,
+            strict = true,
+        )
     val textUnits = stateList<TextUnit>(context.state, "text_units")
     val summaries = summarizer.summarize(entities, relationships, textUnits)
     context.state["entity_summaries"] = summaries.entitySummaries
+    val descriptions = summaries.entitySummaries.associate { it.entityId to it.summary }
+    context.state["entities"] = entities.map { it.copy(description = descriptions[it.id]?.takeIf(String::isNotBlank) ?: it.description) }
     context.state["relationships"] = summaries.relationships
     context.outputStorage.set(
         "entity_summaries.txt",
@@ -266,6 +367,7 @@ private suspend fun writeOutputs(
     config: GraphRagConfig,
     context: PipelineRunContext,
 ): WorkflowResult {
+    val outputDir = (context.outputStorage as? FilePipelineStorage)?.root ?: config.outputDir
     val entities = stateList<Entity>(context.state, "entities")
     val relationships = stateList<Relationship>(context.state, "relationships")
     val writer = ParquetWriterHelper()
@@ -273,6 +375,7 @@ private suspend fun writeOutputs(
     val entityEmbeddings = stateList<EntityEmbedding>(context.state, "entity_embeddings")
     val communities = stateList<CommunityAssignment>(context.state, "communities")
     val reports = stateList<CommunityReport>(context.state, "community_reports")
+    val reportEmbeddings = stateList<CommunityReportEmbedding>(context.state, "community_report_embeddings")
     val claims = stateList<Claim>(context.state, "claims")
     val textUnits = stateList<TextUnit>(context.state, "text_units")
     val summaries = stateList<EntitySummary>(context.state, "entity_summaries")
@@ -283,21 +386,53 @@ private suspend fun writeOutputs(
                 reports,
             )
     withContext(Dispatchers.IO) {
-        writer.writeEntities(config.outputDir.resolve("entities.parquet"), entities)
-        writer.writeRelationships(config.outputDir.resolve("relationships.parquet"), relationships)
-        writer.writeTextEmbeddings(config.outputDir.resolve("text_embeddings.parquet"), textEmbeddings)
-        writer.writeEntityEmbeddings(config.outputDir.resolve("entity_embeddings.parquet"), entityEmbeddings)
-        writer.writeCommunityAssignments(config.outputDir.resolve("communities.parquet"), communities)
-        config.outputDir.resolve("community_reports.json").apply {
+        writer.writeEntities(outputDir.resolve("entities.parquet"), entities)
+        writer.writeRelationships(outputDir.resolve("relationships.parquet"), relationships, entities)
+        writer.writeTextEmbeddings(outputDir.resolve("text_embeddings.parquet"), textEmbeddings)
+        writer.writeEntityEmbeddings(outputDir.resolve("entity_embeddings.parquet"), entityEmbeddings)
+        val hierarchy = context.state.getTypedValue<Map<Int, Int>>("community_hierarchy").orEmpty()
+        val rows = finalCommunities(communities, hierarchy, relationships)
+        writer.writeCommunities(outputDir.resolve("communities.parquet"), rows)
+        writer.writeCommunityReports(outputDir.resolve("community_reports.parquet"), reports, rows)
+        writer.writeCommunityReportEmbeddings(outputDir.resolve("community_report_embeddings.parquet"), reportEmbeddings)
+        outputDir.resolve("community_reports.json").apply {
             java.nio.file.Files
                 .createDirectories(parent)
             java.nio.file.Files
                 .writeString(this, reportsJson)
         }
-        writer.writeTextUnits(config.outputDir.resolve("text_units.parquet"), textUnits)
-        writer.writeEntitySummaries(config.outputDir.resolve("entity_summaries.parquet"), summaries)
-        writer.writeClaims(config.outputDir.resolve("claims.parquet"), claims)
-        val vectorStore = LocalVectorStore(config.outputDir.resolve("vector_store.json"))
+        val documents = context.state.getList<IndexDocument>("documents")
+        writer.writeDocuments(outputDir.resolve("documents.parquet"), documents, textUnits)
+        if (config.snapshots.graphml) writeGraphml(outputDir.resolve("graph.graphml"), entities, relationships)
+        if (config.snapshots.embeddings) {
+            val textUnitIds = textUnits.associate { it.chunkId to it.id }
+            val reportIds = reports.associate { it.communityId to it.id }
+            writer.writeEmbeddingSnapshot(
+                outputDir.resolve("embeddings.text_unit_text.parquet"),
+                textEmbeddings.mapNotNull { embedding -> textUnitIds[embedding.chunkId]?.let { it to embedding.vector } },
+            )
+            writer.writeEmbeddingSnapshot(
+                outputDir.resolve("embeddings.entity_description.parquet"),
+                entityEmbeddings.map { it.entityId to it.vector },
+            )
+            writer.writeEmbeddingSnapshot(
+                outputDir.resolve("embeddings.community_full_content.parquet"),
+                reportEmbeddings.mapNotNull { embedding -> reportIds[embedding.communityId]?.let { it to embedding.vector } },
+            )
+        }
+        writer.writeTextUnits(
+            outputDir.resolve("text_units.parquet"),
+            textUnits,
+            entities,
+            relationships,
+            claims,
+            documents.associate { it.source to it.id },
+            config.chunker::countTokens,
+        )
+        if (claims.isNotEmpty() || config.extractClaims) writer.writeCovariates(outputDir.resolve("covariates.parquet"), claims)
+        writer.writeEntitySummaries(outputDir.resolve("entity_summaries.parquet"), summaries)
+        writer.writeClaims(outputDir.resolve("claims.parquet"), claims)
+        val vectorStore = LocalVectorStore(outputDir.resolve("vector_store.json"))
         vectorStore.save(textEmbeddings, entityEmbeddings)
     }
     context.outputStorage.set("outputs_written.txt", "Parquet written at ${Instant.now()}")
@@ -311,10 +446,12 @@ private suspend fun communityDetection(
 ): WorkflowResult {
     val entities = stateList<Entity>(context.state, "entities")
     val relationships = stateList<Relationship>(context.state, "relationships")
-    val detector = CommunityDetectionWorkflow()
+    val detector = CommunityDetectionWorkflow(config.clustering)
     val detection = detector.detect(entities, relationships)
     val assignments = detection.assignments
     context.state["communities"] = assignments
+    val memberships = assignments.groupBy({ it.entityId }, { it.communityId })
+    context.state["entities"] = entities.map { it.copy(communityIds = memberships[it.id].orEmpty()) }
     context.state["community_hierarchy"] = detection.hierarchy
     context.outputStorage.set(
         "communities.txt",
@@ -339,6 +476,7 @@ private suspend fun communityDetection(
 private suspend fun communityReports(
     config: GraphRagConfig,
     context: PipelineRunContext,
+    fast: Boolean,
 ): WorkflowResult {
     val communities = stateList<CommunityAssignment>(context.state, "communities")
     val entities = stateList<Entity>(context.state, "entities")
@@ -353,8 +491,8 @@ private suspend fun communityReports(
                 if (key != null) key to value else null
             }.toMap()
     val priorReports = stateList<CommunityReport>(context.state, "community_reports")
-    val chatModel = sharedChatModel
-    val reporter = CommunityReportWorkflow(chatModel)
+    val chatModel = config.chat("community_reports")
+    val reporter = CommunityReportWorkflow(chatModel, config.prompts, textOnly = fast, strict = true)
     val reports =
         reporter.generateReports(
             communities,
@@ -366,37 +504,17 @@ private suspend fun communityReports(
             priorReports,
         )
     context.state["community_reports"] = reports
+    context.state["community_report_embeddings"] =
+        if ("community_full_content" in config.embeddingNames &&
+            reports.isNotEmpty()
+        ) {
+            config.embedder().embedReports(reports)
+        } else {
+            emptyList()
+        }
     context.outputStorage.set(
         "community_reports.txt",
         "Generated ${reports.size} community reports at ${Instant.now()}",
     )
     return WorkflowResult(result = "community_reports")
 }
-
-/**
- * Creates a shared OpenAiChatModel configured for the pipeline.
- *
- * The model is configured to use the package's OpenAI API key, the "gpt-4o-mini"
- * model name, JSON Schema response formatting capability, and strict JSON schema validation.
- *
- * @return An OpenAiChatModel configured with the shared API key, model name, supported capability
- *         RESPONSE_FORMAT_JSON_SCHEMA, and strict JSON schema enforcement.
- */
-private fun defaultChatModel(): dev.langchain4j.model.openai.OpenAiChatModel =
-    dev.langchain4j.model.openai.OpenAiChatModel
-        .builder()
-        .apiKey(openAiApiKey)
-        .modelName("gpt-4o-mini")
-        .supportedCapabilities(RESPONSE_FORMAT_JSON_SCHEMA)
-        .strictJsonSchema(true)
-        .build()
-
-/**
- * Retrieves the OpenAI API key from the OPENAI_API_KEY environment variable and fails fast if missing.
- *
- * @return The OpenAI API key string.
- * @throws IllegalStateException if `OPENAI_API_KEY` is not set.
- */
-private fun defaultApiKey(): String =
-    System.getenv("OPENAI_API_KEY")
-        ?: error("OPENAI_API_KEY environment variable is required")
