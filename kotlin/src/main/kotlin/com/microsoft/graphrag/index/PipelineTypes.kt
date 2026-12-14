@@ -1,6 +1,7 @@
 package com.microsoft.graphrag.index
 
 import com.microsoft.graphrag.logger.Progress
+import com.microsoft.graphrag.query.QueryModelConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import java.nio.file.Path
@@ -60,7 +61,25 @@ data class GraphRagConfig(
     val inputDir: Path,
     val outputDir: Path,
     val updateOutputDir: Path,
+    val completionModels: Map<String, QueryModelConfig> = emptyMap(),
+    val embeddingModel: QueryModelConfig? = null,
+    val promptTuningModel: QueryModelConfig? = null,
+    val embeddingNames: Set<String> = DEFAULT_EMBEDDING_NAMES,
+    val extractClaims: Boolean = true,
+    val chunker: DocumentChunker = DocumentChunker(),
+    val fastGraph: FastGraphConfig = FastGraphConfig(),
+    val clustering: ClusteringConfig = ClusteringConfig(),
+    val maxGraphGleanings: Int = 1,
+    val summaryMaxLength: Int = 500,
+    val summaryMaxInputTokens: Int = 4_000,
+    val snapshots: IndexSnapshots = IndexSnapshots(),
+    val pruneGraph: FastGraphPruning? = null,
+    val filePattern: Regex? = null,
+    val prompts: PromptRepository = PromptRepository(),
+    val entityTypes: List<String> = listOf("organization", "person", "geo", "event"),
 )
+
+internal val DEFAULT_EMBEDDING_NAMES = setOf("text_unit_text", "entity_description", "community_full_content")
 
 /**
  * Callbacks invoked during workflow execution.
@@ -182,6 +201,8 @@ data class PipelineRunContext(
     val state: MutableMap<String, Any?> = linkedMapOf(),
     val stats: PipelineRunStats = PipelineRunStats(),
     val previousStorage: PipelineStorage? = null,
+    val previousState: Map<String, Any?>? = null,
+    val preloadedChunks: List<DocumentChunk>? = null,
 )
 
 /**

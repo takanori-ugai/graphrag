@@ -111,27 +111,26 @@ fun main(args: Array<String>) =
                     payloadOverride = Payload(textEmbeddings, emptyList()),
                 )
 
-            val result =
-                BasicQueryEngine(
-                    streamingModel = streamingModel,
-                    embeddingModel = embeddingModel,
-                    vectorStore = vectorStore,
-                    textUnits = textUnits,
-                    textEmbeddings = textEmbeddings,
-                    topK = parsed.topK,
-                ).answer(
-                    question = sample.question,
-                    responseType = "Answer with one or a few words only (no sentences).",
-                )
-
             val answer =
                 try {
+                    val result =
+                        BasicQueryEngine(
+                            streamingModel = streamingModel,
+                            embeddingModel = embeddingModel,
+                            vectorStore = vectorStore,
+                            textUnits = textUnits,
+                            textEmbeddings = textEmbeddings,
+                            topK = parsed.topK,
+                        ).answer(
+                            question = sample.question,
+                            responseType = "Answer with one or a few words only (no sentences).",
+                        )
                     val normalized = normalizeModelResponse(result.answer)
                     JsonAnswerParser.parse(normalized).response.trim()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    System.err.println("Warning: Failed to parse response for sample ${sample.id}: ${e.message}")
+                    System.err.println("Warning: Failed to answer sample ${sample.id}: ${e.message}")
                     ""
                 }
             predictions.add(answer)

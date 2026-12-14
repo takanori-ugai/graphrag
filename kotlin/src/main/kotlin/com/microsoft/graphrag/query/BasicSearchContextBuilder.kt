@@ -3,12 +3,10 @@ package com.microsoft.graphrag.query
 import com.knuddels.jtokkit.Encodings
 import com.knuddels.jtokkit.api.Encoding
 import com.knuddels.jtokkit.api.EncodingType
-import com.microsoft.graphrag.index.LocalVectorStore
 import com.microsoft.graphrag.index.TextEmbedding
 import com.microsoft.graphrag.index.TextUnit
+import com.microsoft.graphrag.index.VectorSearch
 import dev.langchain4j.model.embedding.EmbeddingModel
-import dev.langchain4j.model.output.Response
-import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.sqrt
@@ -20,16 +18,14 @@ import kotlin.math.sqrt
 @Suppress("LongParameterList")
 class BasicSearchContextBuilder(
     private val embeddingModel: EmbeddingModel,
-    private val vectorStore: LocalVectorStore,
+    private val vectorStore: VectorSearch,
     private val textUnits: List<TextUnit>,
     private val textEmbeddings: List<TextEmbedding>,
     private val columnDelimiter: String = "|",
     private val encoding: Encoding = Encodings.newLazyEncodingRegistry().getEncoding(EncodingType.CL100K_BASE),
-    private val textIdColumn: String = "source_id",
+    private val textIdColumn: String = "id",
     private val textColumn: String = "text",
 ) {
-    private val logger = KotlinLogging.logger {}
-
     /**
      * Result of building a basic search context.
      *
@@ -58,11 +54,11 @@ class BasicSearchContextBuilder(
     /**
      * Builds a token-budgeted search context by retrieving and ranking text chunks relevant to `query`.
      *
-     * The method embeds the query (unless `query` is blank), attempts nearest-chunk retrieval from the vector store,
+     * The method embeds the query (unless `query` is empty), attempts nearest-chunk retrieval from the vector store,
      * and falls back to embedding-based scoring of precomputed text embeddings when needed. It assembles a header
      * and delimited rows (columns are `textIdColumn` and `textColumn`) until `maxContextTokens` would be exceeded.
      *
-     * @param query The user query text; when blank, embedding-based nearest retrieval is skipped.
+     * @param query The user query text; when empty, embedding-based nearest retrieval is skipped.
      * @param k Maximum number of candidate chunks to consider for ranking (default 10).
      * @param maxContextTokens Maximum allowed tokens for the returned context (including the header).
      * @param contextName Map key under which the selected context records are returned.
@@ -77,16 +73,16 @@ class BasicSearchContextBuilder(
         query: String,
         k: Int = 10,
         maxContextTokens: Int = 12_000,
-        contextName: String = "Sources",
+        contextName: String = "sources",
     ): BasicContextResult {
-        val queryEmbedding = if (query.isBlank()) null else embed(query)
-        val textByChunkId = textUnits.associateBy { it.chunkId }
+        val queryEmbedding = if (query.isEmpty()) null else embed(query)
+        val textByChunkId = textUnits.associateBy { it.id } + textUnits.associateBy { it.chunkId }
+        val citationIds = textUnits.associate { it.id to (it.shortId ?: it.id) }
         val nearest =
             if (queryEmbedding.isNullOrEmpty()) {
                 emptyList()
             } else {
-                vectorStore
-                    .nearestTextChunks(queryEmbedding, k)
+                withContext(Dispatchers.IO) { vectorStore.nearestTextChunks(queryEmbedding, k) }
                     .mapNotNull { (chunkId, distance) ->
                         textByChunkId[chunkId]?.let { QueryContextChunk(it.id, it.text, distance) }
                     }
@@ -96,8 +92,12 @@ class BasicSearchContextBuilder(
             if (nearest.isNotEmpty() || queryEmbedding.isNullOrEmpty()) {
                 emptyList()
             } else {
+                require(textEmbeddings.none { it.vector.isNotEmpty() } || textEmbeddings.any { it.vector.size == queryEmbedding.size }) {
+                    "Query embedding dimension does not match the text embeddings."
+                }
                 textEmbeddings
                     .mapNotNull { embedding ->
+                        if (embedding.vector.size != queryEmbedding.size || embedding.vector.any { !it.isFinite() }) return@mapNotNull null
                         val unit = textByChunkId[embedding.chunkId] ?: return@mapNotNull null
                         val score = cosineSimilarity(queryEmbedding, embedding.vector)
                         QueryContextChunk(unit.id, unit.text, score)
@@ -105,7 +105,8 @@ class BasicSearchContextBuilder(
                     .take(k)
             }
 
-        val ranked = if (nearest.isNotEmpty()) nearest else fallback
+        val matches = (nearest.ifEmpty { fallback }).associateBy { it.id }
+        val ranked = textUnits.mapNotNull { matches[it.id] }.distinctBy { it.id }
         val header = "$textIdColumn$columnDelimiter$textColumn"
         val rows = StringBuilder()
         val contextChunks = mutableListOf<QueryContextChunk>()
@@ -113,7 +114,13 @@ class BasicSearchContextBuilder(
         var tokens = tokenCount("$header\n")
 
         for (chunk in ranked) {
-            val row = "${chunk.id}$columnDelimiter${chunk.text}\n"
+            val citationId = citationIds.getValue(chunk.id)
+            val row =
+                listOf(
+                    citationId,
+                    chunk.text,
+                ).joinToString(columnDelimiter) { escapeContextCell(it.replace("\\", "\\\\"), columnDelimiter) } +
+                    "\n"
             val rowTokens = tokenCount(row)
             if (tokens + rowTokens > maxContextTokens) {
                 break
@@ -121,15 +128,15 @@ class BasicSearchContextBuilder(
             rows.append(row)
             tokens += rowTokens
             contextChunks += chunk
-            contextRecords += mutableMapOf(textIdColumn to chunk.id, textColumn to chunk.text)
+            contextRecords +=
+                mutableMapOf(
+                    textIdColumn to citationId,
+                    textColumn to chunk.text,
+                    (if (textIdColumn == "source_id") "persistent_id" else "source_id") to chunk.id,
+                )
         }
 
-        val contextText =
-            if (rows.isEmpty()) {
-                "$header\n"
-            } else {
-                "$header\n${rows.toString().trimEnd()}"
-            }
+        val contextText = if (query.isNotEmpty() && ranked.isEmpty()) "\n" else "$header\n$rows"
 
         return BasicContextResult(
             contextText = contextText,
@@ -148,20 +155,16 @@ class BasicSearchContextBuilder(
      * Compute an embedding vector for the given text using the configured embedding model.
      *
      * @param text The input text to embed.
-     * @return The embedding vector as a list of `Double`, or `null` if embedding failed.
+     * @return The embedding vector as a list of `Double`.
      */
-    private suspend fun embed(text: String): List<Double>? =
+    private suspend fun embed(text: String): List<Double> =
         withContext(Dispatchers.IO) {
-            runCatching {
-                val response: Response<dev.langchain4j.data.embedding.Embedding> = embeddingModel.embed(text)
-                response
-                    .content()
-                    .vector()
-                    .asList()
-                    .map { it.toDouble() }
-            }.getOrElse { error ->
-                logger.warn { "Embedding failed for basic search ($error)" }
-                null
+            try {
+                embeddingModel.embedQuery(text).map(Float::toDouble)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
             }
         }
 
@@ -170,7 +173,7 @@ class BasicSearchContextBuilder(
      *
      * @return The number of tokens in the provided text.
      */
-    private fun tokenCount(text: String): Int = encoding.countTokens(text)
+    private fun tokenCount(text: String): Int = encoding.countTokensOrdinary(text)
 
     /**
      * Compute the cosine similarity between two vectors.

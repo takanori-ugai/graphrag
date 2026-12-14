@@ -19,6 +19,7 @@ data class Covariate(
     val subjectId: String,
     val covariateType: String = "covariate",
     val attributes: Map<String, String> = emptyMap(),
+    val shortId: String? = null,
 )
 
 /**
@@ -177,6 +178,9 @@ data class CommunityReport(
     val fullContent: String? = null,
     val shortId: String? = null,
     val attributes: Map<String, String> = emptyMap(),
+    val ratingExplanation: String? = null,
+    val findingsJson: String? = null,
+    val fullContentJson: String? = null,
 )
 
 /**
@@ -206,6 +210,7 @@ data class Claim
         @param:JsonProperty("endDate") val endDate: String,
         @param:JsonProperty("description") val description: String,
         @param:JsonProperty("sourceText") val sourceText: String,
+        val textUnitId: String? = null,
     )
 
 /**
@@ -222,6 +227,9 @@ data class TextUnit(
     val chunkId: String,
     val text: String,
     val sourcePath: String,
+    val shortId: String? = null,
+    val relationshipIds: List<String> = emptyList(),
+    val attributes: Map<String, String> = emptyMap(),
 )
 
 /**
@@ -246,4 +254,12 @@ data class EntitySummary(
 data class GraphExtractResult(
     val entities: List<Entity>,
     val relationships: List<Relationship>,
+)
+
+/** Original document retained across incremental generations. */
+@Serializable
+internal data class IndexDocument(
+    val source: String,
+    val text: String,
+    val id: String = stableIndexId("document", source),
 )

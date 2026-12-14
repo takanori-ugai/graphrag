@@ -18,6 +18,7 @@ class ClaimsWorkflow(
     private val chatModel: OpenAiChatModel,
     private val prompts: PromptRepository = PromptRepository(),
     private val objectMapper: ObjectMapper = jacksonObjectMapper(),
+    private val strict: Boolean = false,
 ) {
     /**
      * Extracts claims from the provided document chunks.
@@ -44,11 +45,12 @@ class ClaimsWorkflow(
                 runCatching {
                     extractClaimsJson(prompt)
                 }.getOrElse {
+                    if (strict || it is kotlinx.coroutines.CancellationException) throw it
                     logger.warn { "Failed to parse claims JSON: ${it.message}" }
                     emptyList()
                 }
             logger.debug { "Claims parsed for chunk ${chunk.id}: ${extracted.size}" }
-            claims += extracted
+            claims += extracted.map { it.copy(textUnitId = "tu-${chunk.id}") }
         }
         return claims
     }
@@ -60,12 +62,13 @@ class ClaimsWorkflow(
                 UserMessage(prompt),
             )
         val response = chat(messages)
-        if (response.isBlank()) return emptyList()
-
-        val json = extractJsonArray(response) ?: return emptyList()
+        val json = extractJsonArray(response)
+        if (strict) requireNotNull(json) { "Claim extraction did not return a JSON array." }
+        if (json == null) return emptyList()
         return runCatching {
             objectMapper.readValue(json, Array<Claim>::class.java).toList()
         }.getOrElse {
+            if (strict || it is kotlinx.coroutines.CancellationException) throw it
             logger.warn { "Claims JSON decode failed: ${it.message}" }
             emptyList()
         }
@@ -81,6 +84,7 @@ class ClaimsWorkflow(
     private fun chat(messages: List<ChatMessage>): String =
         runCatching { chatModel.chat(messages).aiMessage().text() }
             .getOrElse {
+                if (strict || it is kotlinx.coroutines.CancellationException) throw it
                 logger.warn { "Claim extraction chat failed: ${it.message}" }
                 ""
             }

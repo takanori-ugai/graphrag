@@ -1,6 +1,6 @@
 package com.microsoft.graphrag.cli
 
-import com.microsoft.graphrag.index.GraphRagConfig
+import com.microsoft.graphrag.index.IndexConfigLoader
 import com.microsoft.graphrag.index.NoopWorkflowCallbacks
 import com.microsoft.graphrag.index.PipelineRunResult
 import com.microsoft.graphrag.index.defaultPipeline
@@ -54,31 +54,38 @@ class IndexRunner(
         out.println("Index command received (update=${options.isUpdate})")
         printOptions(options)
 
+        val method = options.method.lowercase()
+        require(
+            method in if (options.isUpdate) setOf("standard", "fast", "standard-update", "fast-update") else setOf("standard", "fast"),
+        ) {
+            "Unsupported indexing method: ${options.method}"
+        }
+        val fast = method == "fast" || method == "fast-update"
+        val config = IndexConfigLoader.load(options.root, options.config, options.output).graphConfig
         if (options.dryRun) {
-            out.println("Dry run requested: validating configuration only (placeholder).")
+            out.println("Resolved input directory: ${config.inputDir}")
+            out.println("Resolved output directory: ${config.outputDir}")
             return
         }
 
-        val config =
-            GraphRagConfig(
-                rootDir = options.root,
-                inputDir = options.root.resolve("input"),
-                outputDir = options.output?.resolve("output") ?: options.root.resolve("output"),
-                updateOutputDir = options.output?.resolve("update_output") ?: options.root.resolve("update_output"),
-            )
-
         runBlocking {
+            var failure: String? = null
             runPipeline(
-                pipeline = defaultPipeline(),
+                pipeline = defaultPipeline(fast),
                 config = config,
                 callbacks = NoopWorkflowCallbacks(),
                 isUpdateRun = options.isUpdate,
             ).collect { result: PipelineRunResult ->
-                out.println("Workflow ${result.workflow} completed (errors=${result.errors?.size ?: 0})")
+                if (result.errors.isNullOrEmpty()) {
+                    out.println("Workflow ${result.workflow} completed: ${result.result}")
+                } else {
+                    failure = "Workflow ${result.workflow} failed: ${result.errors.joinToString()}"
+                }
             }
+            check(failure == null) { failure.orEmpty() }
         }
 
-        out.println("Index pipeline completed (placeholder).")
+        out.println("Index pipeline completed.")
     }
 
     private fun printOptions(options: IndexOptions) {

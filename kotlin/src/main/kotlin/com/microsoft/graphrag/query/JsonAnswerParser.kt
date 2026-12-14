@@ -18,7 +18,7 @@ internal object JsonAnswerParser {
     fun parse(raw: String): Parsed {
         val fallback = Parsed(raw = raw, response = raw, followUps = emptyList(), score = null)
         return runCatching {
-            val element = Json.parseToJsonElement(raw)
+            val element = Json.parseToJsonElement(unwrapJsonResponse(raw))
             val obj = element as? JsonObject ?: return fallback
             val response = obj["response"]?.jsonPrimitive?.content ?: raw
             val followUps =
@@ -30,3 +30,19 @@ internal object JsonAnswerParser {
         }.getOrElse { fallback }
     }
 }
+
+internal fun unwrapJsonResponse(raw: String): String {
+    val text = raw.trim()
+    if (!text.startsWith("```") || !text.endsWith("```")) return text
+    return text.substringAfter('\n', text).removeSuffix("```").trim()
+}
+
+internal fun escapeContextCell(
+    value: String,
+    delimiter: String = "|",
+): String =
+    if (delimiter in value || value.any { it in listOf('\n', '\r', '"') }) {
+        "\"${value.replace("\"", "\"\"")}\""
+    } else {
+        value
+    }

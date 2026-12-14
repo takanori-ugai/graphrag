@@ -3,18 +3,21 @@ package com.microsoft.graphrag.query
 import com.knuddels.jtokkit.Encodings
 import com.knuddels.jtokkit.api.Encoding
 import com.knuddels.jtokkit.api.EncodingType
-import com.microsoft.graphrag.index.LocalVectorStore
 import com.microsoft.graphrag.index.TextEmbedding
 import com.microsoft.graphrag.index.TextUnit
+import com.microsoft.graphrag.index.VectorSearch
 import dev.langchain4j.data.message.SystemMessage
 import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.chat.response.ChatResponse
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler
 import dev.langchain4j.model.embedding.EmbeddingModel
 import dev.langchain4j.model.openai.OpenAiStreamingChatModel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.future.await
 import java.util.concurrent.CompletableFuture
 
 /**
@@ -69,7 +72,7 @@ data class QueryResult(
 class BasicQueryEngine(
     private val streamingModel: OpenAiStreamingChatModel,
     embeddingModel: EmbeddingModel,
-    vectorStore: LocalVectorStore,
+    vectorStore: VectorSearch,
     textUnits: List<TextUnit>,
     textEmbeddings: List<TextEmbedding>,
     private val topK: Int = 10,
@@ -167,6 +170,7 @@ class BasicQueryEngine(
                 )
             callbacks.forEach { it.onContext(contextResult.contextRecords) }
             val prompt = buildPrompt(responseType, contextResult.contextText)
+            var received = false
             streamingModel.chat(
                 listOf(
                     SystemMessage(prompt),
@@ -174,11 +178,19 @@ class BasicQueryEngine(
                 ),
                 object : StreamingChatResponseHandler {
                     override fun onPartialResponse(partialResponse: String) {
+                        received = received || partialResponse.isNotEmpty()
                         callbacks.forEach { it.onLLMNewToken(partialResponse) }
                         trySend(partialResponse)
                     }
 
                     override fun onCompleteResponse(response: ChatResponse) {
+                        if (!received) {
+                            response
+                                .aiMessage()
+                                .text()
+                                ?.takeIf(String::isNotEmpty)
+                                ?.let { trySend(it) }
+                        }
                         close()
                     }
 
@@ -188,7 +200,7 @@ class BasicQueryEngine(
                 },
             )
             awaitClose {}
-        }
+        }.buffer(Channel.UNLIMITED)
 
     /**
      * Build a token-budgeted set of context chunks relevant to the given question.
@@ -216,8 +228,7 @@ class BasicQueryEngine(
         context: String,
     ): String =
         systemPrompt
-            .replace("{context_data}", context)
-            .replace("{response_type}", responseType)
+            .renderQueryPrompt("context_data" to context, "response_type" to responseType)
 
     /**
      * Sends the prompt to the streaming chat model, accumulates streamed tokens, and returns the final
@@ -249,7 +260,7 @@ class BasicQueryEngine(
                 }
 
                 override fun onCompleteResponse(response: ChatResponse) {
-                    future.complete(builder.toString())
+                    future.complete(builder.toString().ifEmpty { response.aiMessage().text().orEmpty() })
                 }
 
                 override fun onError(error: Throwable) {
@@ -257,7 +268,7 @@ class BasicQueryEngine(
                 }
             },
         )
-        return runCatching { future.get() }.getOrElse { "No response generated." }
+        return future.await()
     }
 
     private val contextBuilder =
@@ -272,53 +283,4 @@ class BasicQueryEngine(
 }
 
 internal val DEFAULT_BASIC_SEARCH_SYSTEM_PROMPT =
-    """
----Role---
-
-You are a helpful assistant responding to questions about data in the tables provided.
-
-
----Goal---
-
-Generate a response of the target length and format that responds to the user's question, summarizing all relevant information in the input data tables appropriate for the response length and format.
-
-You should use the data provided in the data tables below as the primary context for generating the response.
-
-If you don't know the answer or if the input data tables do not contain sufficient information to provide an answer, just say so. Do not make anything up.
-
-Points supported by data should list their data references as follows:
-
-"This is an example sentence supported by multiple data references [Data: Sources (record ids)]."
-
-Do not list more than 5 record ids in a single reference. Instead, list the top 5 most relevant record ids and add "+more" to indicate that there are more.
-
-For example:
-
-"Person X is the owner of Company Y and subject to many allegations of wrongdoing [Data: Sources (2, 7, 64, 46, 34, +more)]. He is also CEO of company X [Data: Sources (1, 3)]"
-
-where 1, 2, 3, 7, 34, 46, and 64 represent the source id taken from the "source_id" column in the provided tables.
-
-Do not include information where the supporting evidence for it is not provided.
-
-
----Target response length and format---
-
-{response_type}
-
----Response format---
-
-Return a single JSON object with the following keys:
-{
-  "response": "<answer in markdown>",
-  "score": <integer 0-100>,
-  "follow_up_queries": ["<question 1>", "<question 2>"]
-}
-
-Put your answer in the "response" field, formatted in markdown. If you don't know the answer, say so in the "response" field.
-Use a best-effort score and include up to five follow-up queries relevant to the user's question. If not applicable, use 0 and [].
-
-
----Data tables---
-
-{context_data}
-    """.trimIndent()
+    loadQueryPrompt("basic_search_system_prompt")

@@ -52,7 +52,7 @@ interface PipelineStorage {
  * @property root Root directory for stored artifacts.
  */
 class FilePipelineStorage(
-    private val root: Path,
+    internal val root: Path,
 ) : PipelineStorage {
     override suspend fun get(name: String): String? =
         withContext(Dispatchers.IO) {
@@ -76,7 +76,7 @@ class FilePipelineStorage(
         }
     }
 
-    override fun child(name: String): PipelineStorage = FilePipelineStorage(root.resolve(name))
+    override fun child(name: String): FilePipelineStorage = FilePipelineStorage(root.resolve(name))
 
     override fun find(regex: Regex): Sequence<Pair<String, Path>> {
         if (!Files.exists(root)) {
