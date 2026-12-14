@@ -132,7 +132,7 @@ class QueryIndexLoader(
                 if (blob == null) {
                     loadOutput(output, includeVectors)
                 } else {
-                    blob.withLocalArtifacts { loadOutput(output.copy(path = it), includeVectors) }
+                    blob.withLocalArtifacts(includeVectors) { loadOutput(output.copy(path = it), includeVectors) }
                 }
             }
         return mergeOutputs(resolvedOutputs, partials)
@@ -159,21 +159,23 @@ class QueryIndexLoader(
             if (candidate.blob != null || looksLikeIndexDir(normalized)) {
                 outputs.add(candidate.copy(path = normalized))
             } else if (Files.exists(normalized) && normalized.isDirectory()) {
-                Files
-                    .walk(normalized, 2)
-                    .use { stream ->
-                        stream
-                            .filter { Files.isDirectory(it) }
-                            .filter { path -> normalized.relativize(path).none { it.toString().startsWith(".") } }
-                            .filter { looksLikeIndexDir(activeIndexDirectory(it)) }
-                            .forEach { found ->
-                                outputs.add(
-                                    QueryIndexConfig(
-                                        name = "${candidate.name}_${found.fileName}",
-                                        path = activeIndexDirectory(found),
-                                    ),
-                                )
-                            }
+                val foundDirs =
+                    Files
+                        .walk(normalized, 2)
+                        .use { stream ->
+                            stream
+                                .filter { Files.isDirectory(it) }
+                                .filter { path -> normalized.relativize(path).none { it.toString().startsWith(".") } }
+                                .filter { looksLikeIndexDir(activeIndexDirectory(it)) }
+                                .toList()
+                        }
+                outputs +=
+                    foundDirs.map { found ->
+                        candidate.copy(
+                            name = "${candidate.name}_${found.fileName}",
+                            path = activeIndexDirectory(found),
+                            lanceStore = candidate.lanceStore.takeIf { foundDirs.size == 1 },
+                        )
                     }
             }
         }
@@ -1215,6 +1217,7 @@ class QueryIndexLoader(
                 endDate = endDate,
                 description = description,
                 sourceText = sourceText,
+                textUnitId = group.string("text_unit_id"),
             )
         }
 
@@ -1319,7 +1322,7 @@ class QueryIndexLoader(
             val attrKey = group.string("name", "key")
             val attrValue = group.string("value")
             val pythonAttributes =
-                listOf("object_id", "status", "start_date", "end_date", "description")
+                listOf("object_id", "status", "start_date", "end_date", "description", "text_unit_id")
                     .mapNotNull { key ->
                         group.string(key)?.let { key to it }
                     }.toMap()

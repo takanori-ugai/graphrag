@@ -14,7 +14,10 @@ class QueryBlobStorage internal constructor(
     private val prefix: String,
     private val root: Path,
 ) {
-    internal fun <T> withLocalArtifacts(read: (Path) -> T): T {
+    internal fun <T> withLocalArtifacts(
+        includeVectors: Boolean,
+        read: (Path) -> T,
+    ): T {
         val env = QueryEnvironment(root)
         val builder = BlobContainerClientBuilder().containerName(env.expand(containerName))
         if (connectionString != null) {
@@ -29,6 +32,7 @@ class QueryBlobStorage internal constructor(
             val path = directory.toPath()
             val base = env.expand(prefix).trim('/')
             for (name in ARTIFACTS) {
+                if (!includeVectors && ("embedding" in name || name == "vector_store.json")) continue
                 val blobName = if (base.isEmpty()) name else "$base/$name"
                 try {
                     container.getBlobClient(blobName).downloadToFile(path.resolve(name).toString())

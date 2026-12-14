@@ -73,7 +73,7 @@ class BasicSearchContextBuilder(
         query: String,
         k: Int = 10,
         maxContextTokens: Int = 12_000,
-        contextName: String = "Sources",
+        contextName: String = "sources",
     ): BasicContextResult {
         val queryEmbedding = if (query.isEmpty()) null else embed(query)
         val textByChunkId = textUnits.associateBy { it.id } + textUnits.associateBy { it.chunkId }
@@ -92,6 +92,9 @@ class BasicSearchContextBuilder(
             if (nearest.isNotEmpty() || queryEmbedding.isNullOrEmpty()) {
                 emptyList()
             } else {
+                require(textEmbeddings.none { it.vector.isNotEmpty() } || textEmbeddings.any { it.vector.size == queryEmbedding.size }) {
+                    "Query embedding dimension does not match the text embeddings."
+                }
                 textEmbeddings
                     .mapNotNull { embedding ->
                         if (embedding.vector.size != queryEmbedding.size || embedding.vector.any { !it.isFinite() }) return@mapNotNull null
@@ -125,7 +128,12 @@ class BasicSearchContextBuilder(
             rows.append(row)
             tokens += rowTokens
             contextChunks += chunk
-            contextRecords += mutableMapOf(textIdColumn to citationId, textColumn to chunk.text, "source_id" to chunk.id)
+            contextRecords +=
+                mutableMapOf(
+                    textIdColumn to citationId,
+                    textColumn to chunk.text,
+                    (if (textIdColumn == "source_id") "persistent_id" else "source_id") to chunk.id,
+                )
         }
 
         val contextText = if (query.isNotEmpty() && ranked.isEmpty()) "\n" else "$header\n$rows"
@@ -133,7 +141,7 @@ class BasicSearchContextBuilder(
         return BasicContextResult(
             contextText = contextText,
             contextChunks = contextChunks,
-            contextRecords = mapOf(contextName.lowercase() to contextRecords),
+            contextRecords = mapOf(contextName to contextRecords),
             llmCalls = 0,
             promptTokens = tokenCount(contextText),
             outputTokens = 0,
@@ -151,7 +159,13 @@ class BasicSearchContextBuilder(
      */
     private suspend fun embed(text: String): List<Double> =
         withContext(Dispatchers.IO) {
-            embeddingModel.embedQuery(text).map(Float::toDouble)
+            try {
+                embeddingModel.embedQuery(text).map(Float::toDouble)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
         }
 
     /**

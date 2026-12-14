@@ -34,11 +34,11 @@ data class FastGraphPruning(
         val kept = candidates.filter { it.textUnitIds.size <= frequencyLimit }
         val ids = kept.mapTo(hashSetOf()) { it.id }
         val connected = graph.relationships.filter { it.sourceId in ids && it.targetId in ids }
-        val weights = connected.map { it.weight ?: 1.0 }.sorted()
         val minimum =
-            if (weights.isEmpty() || minEdgePercentile == 0.0) {
+            if (connected.isEmpty() || minEdgePercentile == 0.0) {
                 Double.NEGATIVE_INFINITY
             } else {
+                val weights = connected.map { it.weight ?: 1.0 }.sorted()
                 val index = weights.lastIndex * minEdgePercentile / 100
                 val lower = floor(index).toInt()
                 val upper = minOf(lower + 1, weights.lastIndex)

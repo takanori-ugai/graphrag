@@ -12,6 +12,6 @@ Please response in the following JSON format with two entries:
 - "reason": the reasoning of your rating, please include information that you have considered.
 - "rating": the relevancy rating from 0 to 5, where 0 is the least relevant and 5 is the most relevant.
 {{
-    "reason": str,
-    "rating": int.
+    "reason": "The report addresses part of the question.",
+    "rating": 3
 }}

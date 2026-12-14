@@ -31,7 +31,8 @@ class RemoteSearchParityTest {
             exchange.use {
                 val body = it.requestBody.bufferedReader().readText()
                 requests += Triple(it.requestURI.path, it.requestHeaders.getFirst("api-key"), body)
-                val response = """{"value":[{"doc_id":"a","id":"a","@search.score":0.9}]}""".toByteArray()
+                val field = if ("text-collection" in it.requestURI.path) "doc_id" else "id"
+                val response = """{"value":[{"$field":"a","@search.score":0.9}]}""".toByteArray()
                 it.sendResponseHeaders(200, response.size.toLong())
                 it.responseBody.write(response)
             }
@@ -66,6 +67,14 @@ class RemoteSearchParityTest {
                     "/indexes/community_full_content/docs/search",
                 ),
                 requests.map { it.first },
+            )
+            assertEquals(
+                "id eq 'a'",
+                Json
+                    .parseToJsonElement(requests.last().third)
+                    .jsonObject
+                    .getValue("filter")
+                    .jsonPrimitive.content,
             )
             assertTrue(requests.all { it.second == "fixture" })
             val payload = Json.parseToJsonElement(requests.first().third).jsonObject
@@ -125,6 +134,7 @@ class RemoteSearchParityTest {
         every { container.queryItems(any<SqlQuerySpec>(), any<CosmosQueryRequestOptions>(), Map::class.java) } answers {
             val spec = firstArg<SqlQuerySpec>()
             assertTrue("VectorDistance(c.embedding, @embedding)" in spec.queryText)
+            assertTrue("c.docId AS id" in spec.queryText)
             assertTrue("TOP 3" in spec.queryText)
             assertEquals(listOf(0.2, 0.5), spec.parameters.single().getValue(List::class.java))
             page

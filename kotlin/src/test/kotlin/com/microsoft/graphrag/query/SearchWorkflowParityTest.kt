@@ -444,7 +444,7 @@ class SearchWorkflowParityTest {
             assertTrue(result.contextText.contains("user|\"old question | detail\""))
             assertEquals("three", result.contextRecords.getValue("sources").single()["chapter"])
             assertEquals("4", result.contextRecords.getValue("claim").single()["id"])
-            assertFalse("legacy copy" in result.contextText)
+            assertTrue("legacy copy" in result.contextText)
             assertEquals(listOf("unit"), result.contextChunks.map { it.id })
         }
 
@@ -471,7 +471,7 @@ class SearchWorkflowParityTest {
                 GlobalSearchEngine(
                     chat,
                     List(3) { CommunityReport(it, "report ".repeat(25), attributes = mapOf("custom" to "column value")) },
-                    maxContextTokens = 65,
+                    maxContextTokens = 82,
                     conversationHistoryMaxTurns = 1,
                     mapSystemPrompt = "MAP {context_data}",
                     reduceSystemPrompt = "REDUCE {report_data}",
@@ -539,8 +539,10 @@ class SearchWorkflowParityTest {
                     communityReports = emptyList(),
                     systemPrompt = "Actions: {followups} | Overall: {global_query} | Format: {response_type}\n{context_data}",
                 )
-            engine.answer("action query", "Markdown", driftQuery = "overall {followups}", driftFollowups = 7)
-            engine.streamAnswer("action query", "Markdown", driftQuery = "overall {followups}", driftFollowups = 7).toList()
+            val answer = engine.answer("action query", "Markdown", driftQuery = "overall {followups}", driftFollowups = 7)
+            val stream = engine.streamAnswer("action query", "Markdown", driftQuery = "overall {followups}", driftFollowups = 7).toList()
+            assertEquals("answer", answer.answer)
+            assertEquals("answer", stream.joinToString(""))
             assertEquals(2, calls.size)
             assertEquals(calls[0], calls[1])
             val prompt = (calls[0][0] as SystemMessage).text()
@@ -732,6 +734,33 @@ class SearchWorkflowParityTest {
             verify(exactly = 1) { chat.chat(any<String>(), any<StreamingChatResponseHandler>()) }
             coVerify(exactly = 0) { local.answer(any(), any(), any(), any(), any()) }
         }
+
+    @Test
+    fun `query resolves legacy output and both forms of dotenv references`() {
+        val root = temporaryFolder.root.toPath()
+        Files.writeString(root.resolve(".env"), "ARTIFACT_DIR=\"nested/#artifacts\" # local\nPLAIN=value # local")
+        val env = QueryEnvironment(root) { null }
+        assertEquals("nested/#artifacts/value", env.expand("\$ARTIFACT_DIR/\${PLAIN}"))
+        val settings = root.resolve("settings.yaml")
+        Files.writeString(settings, "basic_search: {k: 2}")
+        assertEquals(
+            root.resolve("sample-index/output"),
+            QueryConfigLoader
+                .load(root, null)
+                .indexes
+                .single()
+                .path,
+        )
+        Files.writeString(settings, "output_storage: {base_dir: '\$ARTIFACT_DIR'}")
+        assertEquals(
+            root.resolve("nested/#artifacts"),
+            QueryConfigLoader
+                .load(root, null)
+                .indexes
+                .single()
+                .path,
+        )
+    }
 
     @Test
     fun `reads Python concurrent and drift action settings`() {

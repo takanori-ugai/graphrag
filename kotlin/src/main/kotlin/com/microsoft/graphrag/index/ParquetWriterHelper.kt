@@ -211,6 +211,7 @@ class ParquetWriterHelper {
                 addField(requiredString("endDate"))
                 addField(requiredString("description"))
                 addField(requiredString("sourceText"))
+                addField(optionalString("text_unit_id"))
             }
         write(path, schema, claims) { c, w ->
             w.write("subject", c.subject)
@@ -221,6 +222,7 @@ class ParquetWriterHelper {
             w.write("endDate", c.endDate)
             w.write("description", c.description)
             w.write("sourceText", c.sourceText)
+            c.textUnitId?.let { w.write("text_unit_id", it) }
         }
     }
 

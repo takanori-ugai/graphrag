@@ -68,7 +68,7 @@ internal class PromptTuner(
         val input = extraction.substringAfter("-Real Data-")
         val guidance = "Domain: $domain\nAnalyst perspective: ${tuning.persona}\nWrite descriptions in $language."
         val discovered = if (options.discoverTypes) "\nAdditional domain entity types: ${types.joinToString()}" else ""
-        val prefix = "$rules\n\n$guidance$discovered\n\nExamples:\n"
+        val prefix = "Response format: JSON\n$rules\n\n$guidance$discovered\n\nExamples:\n"
         val suffix = "\n-Real Data-$input"
         val extractionPrompt =
             buildString {
@@ -194,7 +194,7 @@ internal class PromptTuner(
         require((result["entities"] as? JsonArray)?.isNotEmpty() == true && result["relationships"] is JsonArray) {
             "Prompt tuning returned an invalid graph example."
         }
-        return "Text: $excerpt\nOutput: $result\n\n"
+        return ExtractGraphWorkflow.escapeExample("Text: $excerpt\nOutput: $result\n\n")
     }
 
     private fun tokens(text: String): Int = encoding.countTokensOrdinary(text)

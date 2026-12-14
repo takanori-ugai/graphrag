@@ -135,7 +135,7 @@ object IndexConfigLoader {
      * @param fallback Directory name to use when `configured` is blank.
      * @return The resolved, normalized `Path` to use as the base directory.
      */
-    private fun resolveBaseDir(
+    internal fun resolveBaseDir(
         root: Path,
         configured: String?,
         fallback: String,

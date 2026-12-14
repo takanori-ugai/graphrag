@@ -288,7 +288,7 @@ object StateCodec {
                     }
                 }
 
-                "index_method", "update_timestamp" -> {
+                "embedding_identity", "index_method", "update_timestamp" -> {
                     if (value is JsonPrimitive) out[key] = value.content
                 }
 

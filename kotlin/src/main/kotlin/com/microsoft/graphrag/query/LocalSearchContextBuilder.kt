@@ -13,6 +13,7 @@ import com.microsoft.graphrag.index.Relationship
 import com.microsoft.graphrag.index.TextEmbedding
 import com.microsoft.graphrag.index.TextUnit
 import com.microsoft.graphrag.index.VectorSearch
+import com.microsoft.graphrag.index.covariateId
 import dev.langchain4j.model.embedding.EmbeddingModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -254,6 +255,7 @@ class LocalSearchContextBuilder(
         val trial = { candidates: List<Entity>, includeCandidates: Boolean ->
             buildAssociatedSections(
                 candidates,
+                entitySection,
                 localTokens,
                 includeRelationshipWeight,
                 relationshipRankingAttribute,
@@ -322,6 +324,7 @@ class LocalSearchContextBuilder(
 
     private fun buildAssociatedSections(
         entities: List<Entity>,
+        entitySection: String,
         budget: Int,
         includeWeight: Boolean,
         ranking: String,
@@ -331,23 +334,28 @@ class LocalSearchContextBuilder(
     ): AssociatedSections {
         val records = mutableMapOf<String, MutableList<MutableMap<String, String>>>()
         val identifiers = entities.flatMap { listOf(it.id, it.name) }.toSet()
-        val relationship =
+        val sections = mutableListOf<String>()
+
+        fun remaining(): Int {
+            val prefix = (listOf(entitySection) + sections).filter(String::isNotBlank).joinToString("\n\n")
+            return budget - if (prefix.isEmpty()) 0 else tokenCount("$prefix\n\n")
+        }
+        sections +=
             buildRelationshipSection(
                 entities,
                 includeWeight,
                 ranking,
                 topKRelationships,
-                budget,
+                remaining(),
                 includeCandidates,
                 records,
                 identifiers,
             ).first
-        val claims = buildClaimSection(entities, budget, topKClaims, records, includeCandidates, identifiers).first
-        val associated =
-            covariates.map { (type, values) ->
-                buildCovariateSection(type, values, entities, budget, includeCandidates, records).first
-            }
-        return AssociatedSections(listOf(relationship, claims) + associated, records)
+        for ((type, values) in covariates) {
+            sections += buildCovariateSection(type, values, entities, remaining(), includeCandidates, records).first
+        }
+        sections += buildClaimSection(entities, remaining(), topKClaims, records, includeCandidates, identifiers).first
+        return AssociatedSections(sections, records)
     }
 
     /**
@@ -389,7 +397,7 @@ class LocalSearchContextBuilder(
         val included = includeEntityNames.flatMap { entityByName[it.lowercase()].orEmpty() }.distinctBy { it.id }
         val includedIds = included.mapTo(hashSetOf()) { it.id }
         val matched = nearest.filterNot { it.name.lowercase() in excludeSet || it.id in includedIds }.distinctBy { it.id }
-        return included + matched
+        return included + matched.take(k)
     }
 
     /**
@@ -453,7 +461,7 @@ class LocalSearchContextBuilder(
                     .toMutableMap()
                     .apply { this["in_context"] = "true" }
         }
-        val text = builder.toString().trimEnd()
+        val text = if (records.isEmpty()) "" else builder.toString().trimEnd()
         if (records.isNotEmpty()) contextRecords["entities"] = records.toMutableList()
 
         if (returnCandidateContext) {
@@ -622,7 +630,7 @@ class LocalSearchContextBuilder(
             includedIds += rel.id ?: rel.shortId.orEmpty()
             records += record
         }
-        val text = builder.toString().trimEnd()
+        val text = if (records.isEmpty()) "" else builder.toString().trimEnd()
         if (records.isNotEmpty()) contextRecords["relationships"] = records.toMutableList()
         if (returnCandidateContext) {
             val candidateRecords =
@@ -668,7 +676,7 @@ class LocalSearchContextBuilder(
         val outward = relationships.filter { it.sourceId in selectedIdentifiers && it.targetId !in selectedIdentifiers }
         val inward = relationships.filter { it.targetId in selectedIdentifiers && it.sourceId !in selectedIdentifiers }
         val outgoing = outward + inward
-        if (outgoing.size <= 1) return inNetwork + outgoing
+        if (outgoing.size <= 1) return inNetwork + outgoing.take(externalBudget)
 
         val distinctLinks = mutableMapOf<String, MutableSet<String>>()
         for (edge in outgoing) {
@@ -857,17 +865,24 @@ class LocalSearchContextBuilder(
         returnCandidateContext: Boolean = false,
         selectedIdentifiers: Set<String>,
     ): Pair<String, Int> {
-        if (selectedEntities.isEmpty() || claims.isEmpty() ||
-            covariates.any { (type, rows) ->
-                type.equals("claim", ignoreCase = true) && rows.isNotEmpty()
+        if (selectedEntities.isEmpty() || claims.isEmpty()) return "" to 0
+        val shown = contextRecords["claim"].orEmpty().filter { it["in_context"] == "true" }.mapTo(hashSetOf()) { it["id"] }
+        val represented =
+            covariates
+                .filterKeys { it.equals("claim", ignoreCase = true) }
+                .values
+                .flatten()
+                .filter { it.subjectId in selectedIdentifiers && (it.shortId ?: it.id) in shown }
+
+        fun representedClaim(claim: Claim): Boolean =
+            represented.any { row ->
+                val unit = claim.textUnitId ?: row.attributes["text_unit_id"]
+                row.id.endsWith(claim.copy(textUnitId = unit).covariateId())
             }
-        ) {
-            return "" to 0
-        }
         val selectedIds = selectedIdentifiers
         val filtered =
             claims
-                .filter { claim -> claim.subject in selectedIds || claim.`object` in selectedIds }
+                .filter { claim -> (claim.subject in selectedIds || claim.`object` in selectedIds) && !representedClaim(claim) }
                 .take(topK)
         if (filtered.isEmpty()) return "" to 0
         val header =
@@ -902,13 +917,13 @@ class LocalSearchContextBuilder(
                 )
             records += record
         }
-        val text = builder.toString().trimEnd()
+        val text = if (records.isEmpty()) "" else builder.toString().trimEnd()
         if (records.isNotEmpty()) contextRecords["claims"] = records.toMutableList()
         // candidate claims retain ordering and mark out-of-context rows
         if (returnCandidateContext) {
             val candidateRecords =
                 claims
-                    .filter { claim -> claim.subject in selectedIds || claim.`object` in selectedIds }
+                    .filter { claim -> (claim.subject in selectedIds || claim.`object` in selectedIds) && !representedClaim(claim) }
                     .map { claim ->
                         mutableMapOf(
                             "subject" to claim.subject,
@@ -990,7 +1005,7 @@ class LocalSearchContextBuilder(
                     .toMutableMap()
                     .apply { this["in_context"] = "true" }
         }
-        val text = builder.toString().trimEnd()
+        val text = if (records.isEmpty()) "" else builder.toString().trimEnd()
         if (records.isNotEmpty()) contextRecords[covariateType.lowercase()] = records.toMutableList()
 
         if (returnCandidateContext) {
@@ -1209,7 +1224,7 @@ class LocalSearchContextBuilder(
                 }.sortedWith(compareBy<Triple<TextUnit, Int, Int>> { it.second }.thenByDescending { it.third })
 
         val primaryUnits =
-            if (unitInfo.isNotEmpty() || selectedEntities.any { it.textUnitIds.isNotEmpty() }) {
+            if (unitInfo.isNotEmpty()) {
                 unitInfo.map { it.first }
             } else {
                 textUnits.filter { it.chunkId in chunkIds }
@@ -1217,8 +1232,6 @@ class LocalSearchContextBuilder(
         val candidates =
             if (primaryUnits.isNotEmpty()) {
                 primaryUnits.map { it.id to it.text }
-            } else if (selectedEntities.any { it.textUnitIds.isNotEmpty() }) {
-                emptyList()
             } else {
                 selectTextContext(tokenBudget, selectedEntities)
             }

@@ -40,16 +40,30 @@ class ExtractGraphWorkflow(
         val entityTypesValue = entityTypes.joinToString(",")
         require(maxGleanings >= 0) { "extract_graph.max_gleanings must be nonnegative." }
         val promptTemplate = prompts.loadExtractGraphPrompt()
-        val tupleMode = "{tuple_delimiter}" in promptTemplate || COMPLETION_DELIMITER in promptTemplate
+        val instructions = promptTemplate.substringBefore("-Examples-").substringBefore("Examples:")
+        val tupleMode =
+            when (instructions.lineSequence().first().trim()) {
+                "Response format: JSON" -> false
+                "Response format: tuples" -> true
+                else -> "{tuple_delimiter}" in instructions || "Format each entity as (\"entity\"<|>" in instructions
+            }
 
         for (chunk in chunks) {
             val prompt =
-                promptTemplate
-                    .replace("{entity_types}", entityTypesValue)
-                    .replace("{tuple_delimiter}", TUPLE_DELIMITER)
-                    .replace("{record_delimiter}", RECORD_DELIMITER)
-                    .replace("{completion_delimiter}", COMPLETION_DELIMITER)
-                    .replace("{input_text}", chunk.text)
+                fieldPattern.replace(promptTemplate) { field ->
+                    val literal = field.groupValues[1]
+                    if (literal.isNotEmpty()) {
+                        "{$literal}"
+                    } else {
+                        when (field.groupValues[2]) {
+                            "entity_types" -> entityTypesValue
+                            "tuple_delimiter" -> TUPLE_DELIMITER
+                            "record_delimiter" -> RECORD_DELIMITER
+                            "completion_delimiter" -> COMPLETION_DELIMITER
+                            else -> chunk.text
+                        }
+                    }
+                }
             val messages = mutableListOf<ChatMessage>(UserMessage(prompt))
             for (round in 0..maxGleanings) {
                 val response = chat(messages)
@@ -283,6 +297,11 @@ class ExtractGraphWorkflow(
     }
 
     companion object {
+        private const val FIELDS = "entity_types|tuple_delimiter|record_delimiter|completion_delimiter|input_text"
+        private val fieldPattern = Regex("""\{\{($FIELDS)}}|\{($FIELDS)}""")
+
+        internal fun escapeExample(value: String): String = Regex("""\{($FIELDS)}""").replace(value) { "{${it.value}}" }
+
         private const val TUPLE_DELIMITER = "<|>"
         private const val RECORD_DELIMITER = "##"
         private const val COMPLETION_DELIMITER = "<|COMPLETE|>"

@@ -11,10 +11,30 @@ internal class LanceRemoteVectors(
     private val uri: String,
     schemas: Map<String, QueryVectorSchema>,
 ) : RemoteVectorSearch(schemas) {
+    override fun nearestReports(
+        query: List<Double>,
+        limit: Int,
+        allowedIds: Set<String>,
+    ) = if (allowedIds.isEmpty()) emptyList() else search("community_full_content", query, limit, allowedIds)
+
     override fun nearest(
         schema: QueryVectorSchema,
         query: List<Double>,
         limit: Int,
+    ) = queryCollection(schema, query, limit, null)
+
+    override fun nearestFiltered(
+        schema: QueryVectorSchema,
+        query: List<Double>,
+        limit: Int,
+        allowedIds: Set<String>,
+    ) = queryCollection(schema, query, limit, allowedIds)
+
+    private fun queryCollection(
+        schema: QueryVectorSchema,
+        query: List<Double>,
+        limit: Int,
+        allowedIds: Set<String>?,
     ): List<Pair<String, Double>> {
         require(COLLECTION_NAME.matches(schema.indexName)) { "Invalid LanceDB collection name." }
         val nearest =
@@ -29,7 +49,12 @@ internal class LanceRemoteVectors(
             ScanOptions
                 .Builder()
                 .columns(listOf(schema.idField))
-                .nearest(nearest)
+                .apply {
+                    if (allowedIds != null) {
+                        val literals = allowedIds.joinToString { "'${it.replace("'", "''")}'" }
+                        filter("${schema.idField} IN ($literals)").prefilter(true)
+                    }
+                }.nearest(nearest)
                 .build()
         val collection = "${uri.trimEnd('/')}/${schema.indexName}.lance"
         return RootAllocator().use { allocator ->

@@ -30,11 +30,11 @@ class CommunityDetectionWorkflow(
         val unique =
             relationships
                 .filter { it.sourceId in ids && it.targetId in ids }
-                .associateBy { minOf(it.sourceId, it.targetId) to maxOf(it.sourceId, it.targetId) }
+                .groupBy { minOf(it.sourceId, it.targetId) to maxOf(it.sourceId, it.targetId) }
         val edges =
             unique.entries
                 .sortedWith(compareBy({ it.key.first }, { it.key.second }))
-                .map { (pair, relationship) -> WeightedEdge(pair.first, pair.second, relationship.weight ?: 1.0) }
+                .map { (pair, rows) -> WeightedEdge(pair.first, pair.second, rows.sumOf { it.weight ?: 1.0 }) }
         val components = components(edges)
         val activeEdges =
             if (config.useLargestComponent) {

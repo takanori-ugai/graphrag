@@ -1,5 +1,6 @@
 package com.microsoft.graphrag.index
 
+import com.microsoft.graphrag.fittingPrefix
 import dev.langchain4j.model.openai.OpenAiChatModel
 import dev.langchain4j.service.AiServices
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -179,7 +180,7 @@ class CommunityReportWorkflow(
     /**
      * Builds a CSV-formatted section listing text units with the headers `text_unit_id,chunk_id,text`.
      *
-     * Each text unit produces one row; the `text` field is truncated to 500 characters and all fields are CSV-escaped.
+     * Each text unit produces one row; graph-mode excerpts use up to 500 characters and all fields are CSV-escaped.
      *
      * @param textUnits The list of text units to include as rows.
      * @return A CSV string containing the header line followed by one row per text unit.
@@ -188,7 +189,7 @@ class CommunityReportWorkflow(
         buildString {
             appendLine("text_unit_id,chunk_id,text")
             textUnits.forEach { tu ->
-                val trimmed = escapeCsv(tu.text.take(500))
+                val trimmed = escapeCsv(if (textOnly) tu.text else tu.text.take(500))
                 appendLine("${escapeCsv(tu.id)},${escapeCsv(tu.chunkId)},$trimmed")
             }
         }
@@ -201,7 +202,7 @@ class CommunityReportWorkflow(
         claims: List<Claim>,
     ): List<String> {
         if (textOnly && textUnits.isNotEmpty()) {
-            return textUnits.chunked(5).map { batch -> runPrompt(buildTextUnitsSection(batch), maxLength = 220) }
+            return textOnlyMap(textUnits)
         }
         if (textUnits.isEmpty()) {
             val contextText =
@@ -329,15 +330,52 @@ class CommunityReportWorkflow(
         return json.toString()
     }
 
+    private fun textOnlyMap(units: List<TextUnit>): List<String> =
+        buildList {
+            val batch = mutableListOf<TextUnit>()
+
+            fun fits(rows: List<TextUnit>): Boolean {
+                val prompt = reportPrompt(buildTextUnitsSection(rows), 220)
+                return reportTokenizer.countTokensOrdinary(prompt) <= 4_000
+            }
+
+            fun flush() {
+                if (batch.isNotEmpty()) add(runPrompt(buildTextUnitsSection(batch), 220))
+                batch.clear()
+            }
+            for (unit in units) {
+                if (batch.size == 5 || !fits(batch + unit)) flush()
+                var rest = unit.text
+                do {
+                    val part = fittingPrefix(rest) { fits(batch + unit.copy(text = it)) }
+                    require(rest.isEmpty() || part.isNotEmpty()) { "Text unit metadata exceeds the report input budget." }
+                    batch += unit.copy(text = part)
+                    rest = rest.substring(part.length)
+                    if (rest.isNotEmpty()) flush()
+                } while (rest.isNotEmpty())
+            }
+            flush()
+        }
+
+    private val reportTokenizer by lazy {
+        com.knuddels.jtokkit.Encodings
+            .newLazyEncodingRegistry()
+            .getEncoding(com.knuddels.jtokkit.api.EncodingType.O200K_BASE)
+    }
+
+    private fun reportPrompt(
+        inputText: String,
+        maxLength: Int,
+    ) = prompts
+        .loadCommunityReportPrompt(textOnly)
+        .replace("{max_report_length}", maxLength.toString())
+        .replace("{input_text}", inputText)
+
     private fun runPrompt(
         inputText: String,
         maxLength: Int,
     ): String {
-        val prompt =
-            prompts
-                .loadCommunityReportPrompt(textOnly)
-                .replace("{max_report_length}", maxLength.toString())
-                .replace("{input_text}", inputText)
+        val prompt = reportPrompt(inputText, maxLength)
         return runCatching {
             val response = reporter.chat(prompt).orEmpty()
             if (strict) require(response.isNotBlank()) { "Community reporting returned an empty response." }

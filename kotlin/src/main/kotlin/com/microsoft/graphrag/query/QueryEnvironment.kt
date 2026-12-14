@@ -16,12 +16,19 @@ internal class QueryEnvironment(
                     val assignment = line.trim().removePrefix("export ")
                     val key = assignment.substringBefore('=').trim()
                     if (!VARIABLE_NAME.matches(key) || '=' !in assignment) return@mapNotNull null
-                    key to
-                        assignment
-                            .substringAfter('=')
-                            .trim()
-                            .removeSurrounding("\"")
-                            .removeSurrounding("'")
+                    val raw = assignment.substringAfter('=').trim()
+                    val value =
+                        if (raw.startsWith('"') || raw.startsWith('\'')) {
+                            val quote = raw.first()
+                            val end = raw.indexOf(quote, 1)
+                            require(end > 0 && raw.substring(end + 1).trim().let { it.isEmpty() || it.startsWith('#') }) {
+                                "Invalid quoted .env assignment for $key"
+                            }
+                            raw.substring(1, end)
+                        } else {
+                            raw.split(Regex("""\s+#"""), limit = 2).first()
+                        }
+                    key to value
                 }.toMap()
         } else {
             emptyMap()
@@ -32,13 +39,13 @@ internal class QueryEnvironment(
 
     fun expand(value: String): String =
         VARIABLE.replace(value) { match ->
-            val name = match.groupValues[1]
+            val name = match.groupValues[1].ifEmpty { match.groupValues[2] }
             lookup(name) ?: error("Undefined environment variable: $name")
         }
 
     private companion object {
         val VARIABLE_NAME = Regex("[A-Za-z_][A-Za-z0-9_]*")
-        val VARIABLE = Regex("""\$\{([A-Za-z_][A-Za-z0-9_]*)}""")
+        val VARIABLE = Regex("""\$(?:\{([A-Za-z_][A-Za-z0-9_]*)}|([A-Za-z_][A-Za-z0-9_]*))""")
     }
 }
 

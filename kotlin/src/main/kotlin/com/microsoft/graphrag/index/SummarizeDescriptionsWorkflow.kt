@@ -2,6 +2,7 @@ package com.microsoft.graphrag.index
 
 import com.knuddels.jtokkit.Encodings
 import com.knuddels.jtokkit.api.EncodingType
+import com.microsoft.graphrag.fittingPrefix
 import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.openai.OpenAiChatModel
 import dev.langchain4j.service.AiServices
@@ -76,18 +77,21 @@ class SummarizeDescriptionsWorkflow(
         require(available >= 16) { "summarize_descriptions.max_input_tokens is smaller than the prompt budget." }
         val batch = mutableListOf<String>()
 
-        fun truncate(text: String): String = tokenizer.decode(tokenizer.encodeOrdinary(text, (available - 8) / 2).tokens)
-
         fun fits(values: List<String>): Boolean = tokenizer.countTokensOrdinary(render(template, idLabel, values)) <= maxInputTokens
         for (description in descriptions) {
-            val candidate = if (fits(listOf(description))) description else truncate(description)
-            if (batch.isNotEmpty() && !fits(batch + candidate)) {
-                val summary = truncate(callModel(render(template, idLabel, batch)))
+            if (batch.isNotEmpty() && !fits(batch + description)) {
+                val summary = callModel(render(template, idLabel, batch))
+                if (summary.isBlank()) return descriptions.joinToString(" ")
                 batch.clear()
-                if (summary.isNotBlank()) batch.add(summary)
+                batch +=
+                    fittingPrefix(summary) {
+                        tokenizer.countTokensOrdinary(render(template, idLabel, listOf(it))) <=
+                            overhead + available / 2
+                    }
             }
-            batch.add(if (fits(batch + candidate)) candidate else truncate(candidate))
-            require(fits(batch)) { "Unable to fit an entity description in the configured token budget." }
+            val candidate = fittingPrefix(description) { fits(batch + it) }
+            if (candidate.isBlank()) return descriptions.joinToString(" ")
+            batch += candidate
         }
         return callModel(render(template, idLabel, batch)).ifBlank { descriptions.joinToString(" ") }
     }

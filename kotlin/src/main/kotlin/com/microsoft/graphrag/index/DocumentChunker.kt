@@ -76,21 +76,28 @@ class DocumentChunker(
         val tokenizer = encoding
         val tokens = tokenizer?.encodeOrdinary(normalized)
         val length = tokens?.size() ?: normalized.length
+        val bytes = if (tokens != null) normalized.toByteArray() else byteArrayOf()
+        val offsets = if (tokens == null) IntArray(0) else IntArray(length + 1)
+        if (tokens != null) {
+            val token = IntArrayList(1)
+            for (i in 0 until length) {
+                token.clear()
+                token.add(tokens[i])
+                offsets[i + 1] = offsets[i] + tokenizer.decodeBytes(token).size
+            }
+        }
+
+        fun partial(index: Int) = tokens != null && index < length && bytes[offsets[index]].toInt() and 0xc0 == 0x80
         return buildList {
             var start = 0
             while (start < length) {
-                val end = start + minOf(chunkSize, length - start)
-                val slice =
-                    if (tokenizer == null || tokens == null) {
-                        normalized.substring(start, end)
-                    } else {
-                        val window = IntArrayList(end - start)
-                        for (index in start until end) window.add(tokens[index])
-                        tokenizer.decode(window)
-                    }
+                var end = start + minOf(chunkSize, length - start)
+                while (partial(end)) end++
+                val slice = if (tokens == null) normalized.substring(start, end) else bytes.decodeToString(offsets[start], offsets[end])
                 add(DocumentChunk(id = UUID.randomUUID().toString(), sourcePath = sourcePath, text = slice))
                 if (end == length) break
-                start += chunkSize - overlap
+                start = maxOf(start + 1, end - overlap)
+                while (partial(start)) start++
             }
         }
     }

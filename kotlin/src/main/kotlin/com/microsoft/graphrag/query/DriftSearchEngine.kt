@@ -3,6 +3,7 @@ package com.microsoft.graphrag.query
 import com.knuddels.jtokkit.Encodings
 import com.knuddels.jtokkit.api.Encoding
 import com.knuddels.jtokkit.api.EncodingType
+import com.microsoft.graphrag.fittingPrefix
 import com.microsoft.graphrag.index.CommunityReport
 import dev.langchain4j.data.message.SystemMessage
 import dev.langchain4j.data.message.UserMessage
@@ -438,17 +439,25 @@ class DriftSearchEngine(
                         .map { node ->
                             async {
                                 requestSlots.withPermit {
-                                    localQueryEngine.answer(
-                                        node.query,
-                                        responseType,
-                                        driftQuery = question,
-                                        driftFollowups = primerReportLimit,
-                                    )
+                                    try {
+                                        localQueryEngine.answer(
+                                            node.query,
+                                            responseType,
+                                            driftQuery = question,
+                                            driftFollowups = primerReportLimit,
+                                        )
+                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                        throw e
+                                    } catch (error: Exception) {
+                                        logger.warn(error) { "DRIFT local action failed for node ${node.id}" }
+                                        null
+                                    }
                                 }
                             }
                         }.awaitAll()
                 }
             for ((node, local) in batch.zip(results)) {
+                if (local == null) continue
                 state.markResult(node, local)
                 localResults += local
                 totalLlmCalls += local.llmCalls
@@ -685,6 +694,11 @@ class DriftSearchEngine(
                 answers += value
             }
         }
+        if (answers.isEmpty()) {
+            val first = graph.nodes.firstNotNullOfOrNull { it.answer?.takeIf(String::isNotBlank) }.orEmpty()
+            val prefix = fittingPrefix(first) { encoding.countTokensOrdinary("[" + pythonStringLiteral(it) + "]") <= maxDataTokens }
+            if (prefix.isNotEmpty()) answers += pythonStringLiteral(prefix)
+        }
         return answers.joinToString(", ", "[", "]")
     }
 
@@ -772,7 +786,12 @@ class DriftSearchEngine(
                 val vector = checkNotNull(query) { "Remote DRIFT report retrieval requires an embedding model." }
                 val byId = communityReports.associateBy { it.id ?: it.communityId.toString() }
                 withContext(Dispatchers.IO) {
-                    search(vector.map(Float::toDouble), primerReportLimit, byId.keys).mapNotNull { (id, _) -> byId[id] }
+                    try {
+                        search(vector.map(Float::toDouble), primerReportLimit, byId.keys).mapNotNull { (id, _) -> byId[id] }
+                    } catch (error: IncompleteReportScan) {
+                        logger.warn(error) { "Using ranked reports after incomplete remote vector retrieval" }
+                        sorted.take(primerReportLimit)
+                    }
                 }
             }
         val selected = remoteReports ?: sorted.take(primerReportLimit)

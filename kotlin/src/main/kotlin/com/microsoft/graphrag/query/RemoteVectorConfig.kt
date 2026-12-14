@@ -82,6 +82,8 @@ class RemoteVectorConfig internal constructor(
     ): String = requireNotNull(value?.let(env::expand)?.takeIf(String::isNotBlank)) { "vector_store.$field is required for $type." }
 }
 
+internal class IncompleteReportScan : IllegalStateException("Report search reached the 1000-candidate scan limit.")
+
 internal abstract class RemoteVectorSearch(
     private val schemas: Map<String, QueryVectorSchema>,
 ) : VectorSearch,
@@ -108,7 +110,8 @@ internal abstract class RemoteVectorSearch(
             val candidates = search("community_full_content", query, requested)
             val matches = candidates.filter { it.first in allowedIds }.take(target)
             // Existing Python Azure indexes generally do not make the key filterable.
-            if (matches.size >= target || candidates.size < requested || requested == 1_000) return matches
+            if (matches.size >= target || candidates.size < requested) return matches
+            if (requested == 1_000) throw IncompleteReportScan()
             requested = (requested * 2).coerceAtMost(1_000)
         }
     }
@@ -158,16 +161,49 @@ internal class AzureSearchVectors(
     private val credential by lazy { DefaultAzureCredentialBuilder().build() }
     private val scope = if (audience.endsWith("/.default")) audience else "$audience/.default"
 
+    override fun nearestReports(
+        query: List<Double>,
+        limit: Int,
+        allowedIds: Set<String>,
+    ): List<Pair<String, Double>> {
+        if (allowedIds.isEmpty() || limit <= 0) return emptyList()
+        return try {
+            search("community_full_content", query, minOf(limit, allowedIds.size), allowedIds)
+        } catch (_: NonFilterableKey) {
+            super.nearestReports(query, limit, allowedIds)
+        }
+    }
+
+    private class NonFilterableKey : RuntimeException()
+
+    override fun nearestFiltered(
+        schema: QueryVectorSchema,
+        query: List<Double>,
+        limit: Int,
+        allowedIds: Set<String>,
+    ) = searchAzure(schema, query, limit, allowedIds)
+
     override fun nearest(
         schema: QueryVectorSchema,
         query: List<Double>,
         limit: Int,
+    ) = searchAzure(schema, query, limit, null)
+
+    private fun searchAzure(
+        schema: QueryVectorSchema,
+        query: List<Double>,
+        limit: Int,
+        allowedIds: Set<String>?,
     ): List<Pair<String, Double>> {
         val index = URLEncoder.encode(schema.indexName, StandardCharsets.UTF_8)
         val uri = URI.create("${endpoint.trimEnd('/')}/indexes/$index/docs/search?api-version=2024-07-01")
         val k = limit.coerceAtMost(1_000)
         val payload =
             buildJsonObject {
+                if (allowedIds != null) {
+                    put("filter", allowedIds.joinToString(" or ") { "${schema.idField} eq '${it.replace("'", "''")}'" })
+                    put("vectorFilterMode", "preFilter")
+                }
                 put("select", schema.idField)
                 put("top", k)
                 put(
@@ -199,6 +235,9 @@ internal class AzureSearchVectors(
             request.header("api-key", apiKey)
         }
         val response = client.send(request.build(), HttpResponse.BodyHandlers.ofString())
+        if (allowedIds != null && response.statusCode() == 400 && response.body().contains("filterable", ignoreCase = true)) {
+            throw NonFilterableKey()
+        }
         check(response.statusCode() in 200..299) { "Azure AI Search vector query returned HTTP ${response.statusCode()}." }
         val result = Json.parseToJsonElement(response.body()) as? JsonObject
         val rows = result?.get("value") as? JsonArray ?: error("Azure AI Search vector query returned no result array.")

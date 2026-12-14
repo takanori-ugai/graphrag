@@ -6,6 +6,7 @@ import java.util.Locale
 internal fun mergeGraph(
     previous: GraphExtractResult,
     delta: GraphExtractResult,
+    fast: Boolean,
 ): GraphExtractResult {
     val oldIdByName = previous.entities.associate { it.name.uppercase(Locale.ROOT) to it.id }
     val idRemap = delta.entities.associate { it.id to (oldIdByName[it.name.uppercase(Locale.ROOT)] ?: it.id) }
@@ -30,15 +31,16 @@ internal fun mergeGraph(
     val relationships =
         (previous.relationships + newEdges)
             .groupBy { edge ->
-                if (edge.type == "CO_OCCURRENCE" && edge.sourceId > edge.targetId) {
+                if (fast && edge.sourceId > edge.targetId) {
                     edge.targetId to edge.sourceId
                 } else {
                     edge.sourceId to edge.targetId
                 }
-            }.values
-            .map { rows ->
+            }.map { (endpoints, rows) ->
                 val first = rows.first()
                 first.copy(
+                    sourceId = endpoints.first,
+                    targetId = endpoints.second,
                     sourceChunkId = mergeChunkIds(rows.map { it.sourceChunkId }),
                     description = mergeDescriptions(rows.map { it.description }),
                     textUnitIds = rows.flatMap { it.textUnitIds }.distinct(),

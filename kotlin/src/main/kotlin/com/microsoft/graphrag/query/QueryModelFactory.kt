@@ -68,6 +68,20 @@ internal class QueryModelFactory(
             .build()
     }
 
+    internal fun embeddingIdentity(config: QueryModelConfig): String {
+        val endpoint = endpoint(config, "text-embedding-3-small")
+        val fields =
+            listOf(config.connection.provider, endpoint.model, endpoint.url, endpoint.query["api-version"], config.connection.dimensions)
+        val value = fields.joinToString { "${it.toString().length}:$it" }
+        return java.util.HexFormat
+            .of()
+            .formatHex(
+                java.security.MessageDigest
+                    .getInstance("SHA-256")
+                    .digest(value.toByteArray()),
+            )
+    }
+
     fun embedding(config: QueryModelConfig): OpenAiEmbeddingModel {
         val endpoint = endpoint(config, "text-embedding-3-small")
         return OpenAiEmbeddingModel

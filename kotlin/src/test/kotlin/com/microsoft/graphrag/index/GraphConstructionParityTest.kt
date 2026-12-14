@@ -19,6 +19,36 @@ class GraphConstructionParityTest {
     val temporaryFolder = TemporaryFolder()
 
     @Test
+    fun `one-token chunks preserve multibyte characters`() {
+        val source = "東京🧬 café"
+        val chunks = DocumentChunker(1, 0, "cl100k_base").chunkText(source, "fixture")
+        assertEquals(source, chunks.joinToString("") { it.text })
+    }
+
+    @Test
+    fun `JSON extraction preserves tuple markers and literal fields in examples`() =
+        runBlocking {
+            val root = temporaryFolder.root.toPath()
+            val example = ExtractGraphWorkflow.escapeExample("Example {input_text} <|COMPLETE|> {tuple_delimiter}")
+            Files.writeString(
+                Files.createDirectories(root.resolve("prompts")).resolve("extract_graph.txt"),
+                "Emit JSON for {entity_types}\nExamples:\n$example\n-Real Data-\n{input_text}",
+            )
+            val model = mockk<OpenAiChatModel>()
+            every { model.chat(any<List<ChatMessage>>()) } answers {
+                val prompt = firstArg<List<ChatMessage>>().single().toString()
+                assertTrue("Example {input_text} <|COMPLETE|> {tuple_delimiter}" in prompt)
+                assertTrue("actual document" in prompt)
+                val output = """{"entities":[{"name":"Alice","type":"PERSON"}],"relationships":[]}"""
+                ChatResponse.builder().aiMessage(AiMessage(output)).build()
+            }
+            val result =
+                ExtractGraphWorkflow(model, PromptRepository(root), strict = true)
+                    .extract(listOf(DocumentChunk("id", "file", "actual document")))
+            assertEquals("ALICE", result.entities.single().id)
+        }
+
+    @Test
     fun `extracts Python tuple responses from a project prompt`() =
         runBlocking {
             val root = temporaryFolder.root.toPath()
@@ -67,21 +97,24 @@ class GraphConstructionParityTest {
                 ).extract(listOf(DocumentChunk("chunk", "source", "text")), maxGleanings = 1)
             assertEquals(listOf(1, 3), historySizes)
             assertEquals(setOf("ALICE", "BOB", "CAROL"), result.entities.map { it.id }.toSet())
+            assertEquals(2, result.relationships.size)
             assertEquals(mapOf("BOB" to 2.0, "CAROL" to 3.0), result.relationships.associate { it.targetId to it.weight })
         }
 
     @Test
     fun `clustering honors largest component and forms nested communities`() {
-        val ids = listOf("A", "B", "C", "D", "E", "F")
+        val chain = (1..24).map { "node-%02d".format(it) }
+        val ids = chain + listOf("E", "F")
         val entities = ids.map { Entity(it, it, "TYPE", "") }
         val edges =
-            listOf("A" to "B", "B" to "C", "C" to "D", "E" to "F")
+            (chain.zipWithNext() + ("E" to "F"))
                 .map { (left, right) -> Relationship(left, right, "LINK", sourceChunkId = "", weight = 1.0) }
         val detector = CommunityDetectionWorkflow(ClusteringConfig(maxClusterSize = 2, useLargestComponent = true, seed = 42))
         val result = detector.detect(entities, edges)
         assertEquals(result, detector.detect(entities, edges.reversed()))
-        assertEquals(setOf("A", "B", "C", "D"), result.assignments.map { it.entityId }.toSet())
+        assertEquals(chain.toSet(), result.assignments.map { it.entityId }.toSet())
         val members = result.assignments.groupBy({ it.communityId }, { it.entityId })
+        assertTrue(result.hierarchy.isNotEmpty())
         assertTrue(result.hierarchy.all { (child, parent) -> members.getValue(parent).containsAll(members.getValue(child)) })
         val all = CommunityDetectionWorkflow(ClusteringConfig(useLargestComponent = false)).detect(entities, edges)
         assertEquals(ids.toSet(), all.assignments.map { it.entityId }.toSet())

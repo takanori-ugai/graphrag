@@ -158,7 +158,7 @@ class IndexCommand : Runnable {
 
     @Option(
         names = ["-m", "--method"],
-        description = ["Indexing method to use (standard, fast, standard-update, fast-update)."],
+        description = ["Indexing method to use (standard, fast)."],
         defaultValue = "standard",
     )
     var method: String = "standard"

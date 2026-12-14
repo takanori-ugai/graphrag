@@ -118,6 +118,9 @@ class LocalVectorStore(
     ): List<Pair<String, Double>> {
         if (k <= 0 || query.isEmpty() || query.any { !it.isFinite() }) return emptyList()
         val compatible = embeddings.filter { (_, vector) -> vector.size == query.size && vector.all(Double::isFinite) }
+        require(embeddings.none { it.second.isNotEmpty() } || embeddings.any { it.second.size == query.size }) {
+            "Query embedding dimension does not match the index. Rebuild with the configured embedding model."
+        }
         if (compatible.isEmpty()) return emptyList()
         val vectors = compatible.map { it.second.toDoubleArray() }.toTypedArray()
         val labels = compatible.map { it.first }.toTypedArray()

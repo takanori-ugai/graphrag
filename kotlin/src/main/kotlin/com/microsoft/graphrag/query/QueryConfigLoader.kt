@@ -259,7 +259,7 @@ object QueryConfigLoader {
 
         val completionModels = raw.models + raw.completionModels
         val embeddingModels = raw.models + raw.embeddingModels
-        val defaultChatId = if (raw.completionModels.isEmpty()) DEFAULT_CHAT_ID else "default_completion_model"
+        val defaultChatId = if ("default_completion_model" in completionModels) "default_completion_model" else DEFAULT_CHAT_ID
         val defaultChat = resolveModel(completionModels, null, defaultChatId)
         val defaultEmbedding = resolveModel(embeddingModels, null, DEFAULT_EMBEDDING_ID)
         val embeddingConfigs =
@@ -277,8 +277,8 @@ object QueryConfigLoader {
         val globalMapPrompt = loadPrompt(configRoot, raw.globalSearch?.mapPrompt, DEFAULT_MAP_SYSTEM_PROMPT)
         val globalReducePrompt = loadPrompt(configRoot, raw.globalSearch?.reducePrompt, DEFAULT_REDUCE_SYSTEM_PROMPT)
         val knowledgePrompt = raw.globalSearch?.knowledgePrompt?.let { loadPrompt(configRoot, it, DEFAULT_GENERAL_KNOWLEDGE_INSTRUCTION) }
-        val driftPrompt = loadPrompt(configRoot, raw.driftSearch?.prompt, DRIFT_LOCAL_SYSTEM_PROMPT)
-        val primerPrompt = loadPrompt(configRoot, raw.driftSearch?.primerPrompt, DEFAULT_DRIFT_PRIMER_PROMPT)
+        val driftPrompt = loadPrompt(configRoot, raw.driftSearch?.localPrompt, DRIFT_LOCAL_SYSTEM_PROMPT)
+        val primerPrompt = loadPrompt(configRoot, raw.driftSearch?.primerPrompt ?: raw.driftSearch?.prompt, DEFAULT_DRIFT_PRIMER_PROMPT)
         val driftReducePrompt = loadPrompt(configRoot, raw.driftSearch?.reducePrompt, DEFAULT_DRIFT_REDUCE_PROMPT)
         val questionPrompt = loadPrompt(configRoot, raw.questionGenPrompt, QUESTION_SYSTEM_PROMPT)
 
@@ -332,20 +332,13 @@ object QueryConfigLoader {
 
         val drift =
             DriftSearchConfig(
-                prompt = if (raw.driftSearch?.primerPrompt == null && "{community_reports}" in driftPrompt) driftPrompt else primerPrompt,
+                prompt = primerPrompt,
                 reducePrompt = driftReducePrompt,
                 chat = resolveModel(completionModels, raw.driftSearch?.chatModelId, defaultChatId),
                 embeddingModel = embeddingConfigs["drift"]?.model,
                 maxIterations = raw.driftSearch?.nDepth ?: 3,
                 primerReportLimit = raw.driftSearch?.primerReportLimit ?: 20,
-                localPrompt =
-                    if ("{community_reports}" in driftPrompt &&
-                        "{context_data}" !in driftPrompt
-                    ) {
-                        DRIFT_LOCAL_SYSTEM_PROMPT
-                    } else {
-                        driftPrompt
-                    },
+                localPrompt = driftPrompt,
                 primerFolds = raw.driftSearch?.primerFolds ?: 5,
                 concurrency = raw.driftSearch?.concurrency ?: 32,
                 dataMaxTokens = raw.driftSearch?.dataMaxTokens ?: 12_000,
@@ -376,7 +369,7 @@ object QueryConfigLoader {
         if (settingsPath == null) return Triple(emptyMap(), null, null)
         val raw = mapper.readValue(settingsPath.toFile(), RawConfig::class.java)
         val completionModels = raw.models + raw.completionModels
-        val defaultId = if (raw.completionModels.isEmpty()) DEFAULT_CHAT_ID else "default_completion_model"
+        val defaultId = if ("default_completion_model" in completionModels) "default_completion_model" else DEFAULT_CHAT_ID
         val chat =
             mapOf(
                 "extract_graph" to raw.extractGraph?.completionModelId,
@@ -523,7 +516,7 @@ object QueryConfigLoader {
         }
 
         if (raw != null) {
-            val storage = raw.outputStorage ?: raw.output ?: RawStorageConfig()
+            val storage = raw.outputStorage ?: raw.output ?: RawStorageConfig(baseDir = "sample-index/output")
             return listOf(storage.resolve(configRoot, "output", raw.vectorStore?.resolve(configRoot)))
         }
 
@@ -666,7 +659,12 @@ object QueryConfigLoader {
         ): QueryIndexConfig =
             when (type) {
                 "file" -> {
-                    QueryIndexConfig(name, root.resolve(baseDir ?: "output").normalize(), lanceStore = lanceStore)
+                    QueryIndexConfig(
+                        name,
+                        com.microsoft.graphrag.index.IndexConfigLoader
+                            .resolveBaseDir(root, baseDir, "output"),
+                        lanceStore = lanceStore,
+                    )
                 }
 
                 "blob" -> {
@@ -692,7 +690,7 @@ object QueryConfigLoader {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     private data class RawVectorStore(
-        val type: String? = null,
+        val type: String = "lancedb",
         val url: String? = null,
         @param:JsonProperty("api_key") val apiKey: String? = null,
         val audience: String? = null,
@@ -806,6 +804,7 @@ object QueryConfigLoader {
         val concurrency: Int? = null,
         @param:JsonProperty("drift_k_followups") val primerReportLimit: Int? = null,
         val prompt: String? = null,
+        @param:JsonProperty("local_prompt") val localPrompt: String? = null,
         @param:JsonProperty("primer_prompt") val primerPrompt: String? = null,
         @param:JsonProperty("reduce_prompt") val reducePrompt: String? = null,
         @param:JsonAlias("completion_model_id") @param:JsonProperty("chat_model_id") val chatModelId: String? = null,

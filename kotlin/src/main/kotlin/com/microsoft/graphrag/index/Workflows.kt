@@ -85,6 +85,8 @@ private suspend fun loadInputDocuments(
                 documents::add,
             )
     if (context.preloadedChunks != null) {
+        val ids = priorUnits.mapTo(hashSetOf()) { it.chunkId }
+        require(chunks.all { ids.add(it.id) }) { "Duplicate preloaded chunk ID." }
         documents += chunks.groupBy { it.sourcePath }.map { (source, rows) -> IndexDocument(source, rows.joinToString("\n") { it.text }) }
     }
     if (previous != null && documents.isEmpty() && chunks.isEmpty()) return WorkflowResult(result = "No new documents", stop = true)
@@ -136,6 +138,7 @@ private fun mergeIndex(
                 if ("raw_relationships" in previous) previous.getList("raw_relationships") else previous.getList("relationships"),
             ),
             delta,
+            fast,
         )
     val weights =
         if (fast && config.fastGraph.normalizeWeights) {
@@ -243,8 +246,11 @@ private suspend fun embedText(
             progress = { context.callbacks.progress(it) },
             description = "Text embedding progress: ",
         )
-    val previousEmbeddings = context.previousState?.getList<TextEmbedding>("text_embeddings").orEmpty()
-    val retained = (previousEmbeddings + textEmbeddings).associateBy { it.chunkId }
+    val identity = QueryModelFactory(config.rootDir).embeddingIdentity(config.embeddingModel ?: QueryModelConfig(null))
+    val previous = context.previousState
+    val reusable = previous?.takeIf { it.getTypedValue<String>("embedding_identity") == identity }
+    context.state["embedding_identity"] = identity
+    val retained = (reusable?.getList<TextEmbedding>("text_embeddings").orEmpty() + textEmbeddings).associateBy { it.chunkId }
     val missing = context.state.getList<TextUnit>("text_units").filter { it.chunkId !in retained }
     val backfilled = embedder.embedChunks(missing.map { DocumentChunk(it.chunkId, it.sourcePath, it.text) })
     context.state["text_embeddings"] = retained.values.toList() + backfilled
@@ -429,7 +435,7 @@ private suspend fun writeOutputs(
             documents.associate { it.source to it.id },
             config.chunker::countTokens,
         )
-        if (claims.isNotEmpty() || config.extractClaims) writer.writeCovariates(outputDir.resolve("covariates.parquet"), claims)
+        writer.writeCovariates(outputDir.resolve("covariates.parquet"), claims)
         writer.writeEntitySummaries(outputDir.resolve("entity_summaries.parquet"), summaries)
         writer.writeClaims(outputDir.resolve("claims.parquet"), claims)
         val vectorStore = LocalVectorStore(outputDir.resolve("vector_store.json"))

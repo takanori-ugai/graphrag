@@ -9,7 +9,10 @@ import com.microsoft.graphrag.query.LocalSearchContextBuilder.ConversationTurn
 import dev.langchain4j.data.message.SystemMessage
 import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.chat.response.ChatResponse
+import dev.langchain4j.model.chat.response.PartialResponse
+import dev.langchain4j.model.chat.response.PartialResponseContext
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler
+import dev.langchain4j.model.chat.response.StreamingHandle
 import dev.langchain4j.model.openai.OpenAiStreamingChatModel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -233,13 +236,16 @@ class GlobalSearchEngine(
         val reports = if (shuffleReports) shuffleLikePython(candidates) else candidates
         val historyPrefix = if (conversationSection.isBlank()) "" else "$conversationSection\n\n"
         val batch = mutableListOf<ReportRow>()
-        val headerTokens = tokenCount("-----Reports-----\n$header")
-        var batchTokens = headerTokens
+
+        // Reserve history first. A report must fit beside it, including the separator.
+        fun orderedRows(rows: List<ReportRow>) = rows.sortedWith(compareByDescending<ReportRow> { it.weight }.thenByDescending { it.rank })
+
+        fun render(rows: List<ReportRow>) = historyPrefix + header + orderedRows(rows).joinToString("") { it.text }
 
         fun commit() {
             if (batch.isEmpty()) return
-            val ordered = batch.sortedWith(compareByDescending<ReportRow> { it.weight }.thenByDescending { it.rank })
-            chunks += historyPrefix + header + ordered.joinToString("") { it.text }
+            val ordered = orderedRows(batch)
+            chunks += render(batch)
             records += ordered.map { it.record }
             batch.clear()
         }
@@ -254,24 +260,26 @@ class GlobalSearchEngine(
                 } else {
                     (communityWeights[report.communityId] ?: 0).toDouble() / maxWeight
                 }
-            val cells =
+
+            fun reportCells(body: String) =
                 listOf(id, report.title ?: report.communityId.toString()) +
-                    attributes.map { report.attributes[it].orEmpty() } + listOf(weight.toString(), content, rank.toString())
-            val row = cells.joinToString("|") { escapeContextCell(it) } + "\n"
-            val rowTokens = tokenCount(row)
-            if (headerTokens + rowTokens > maxContextTokens) continue
-            if (batchTokens + rowTokens > maxContextTokens) {
-                commit()
-                batchTokens = headerTokens
-            }
+                    attributes.map { report.attributes[it].orEmpty() } + listOf(weight.toString(), body, rank.toString())
+
+            fun rowText(cells: List<String>) = cells.joinToString("|") { escapeContextCell(it) } + "\n"
+            val cells =
+                listOf(content, report.summary).distinct().map(::reportCells).firstOrNull {
+                    tokenCount(historyPrefix + header + rowText(it)) <= maxContextTokens
+                } ?: continue
+            val row = rowText(cells)
             val record =
                 fields.zip(cells).toMap().toMutableMap().apply {
                     this["community_id"] = report.communityId.toString()
                     this["in_context"] = "true"
                     ratings[report.communityId.toString()]?.get("rating")?.let { this["rating"] = it }
                 }
-            batch += ReportRow(row, record, weight, rank)
-            batchTokens += rowTokens
+            val item = ReportRow(row, record, weight, rank)
+            if (tokenCount(render(batch + item)) > maxContextTokens) commit()
+            batch += item
         }
         commit()
         val used = records.mapTo(hashSetOf()) { it["community_id"] }
@@ -593,27 +601,44 @@ class GlobalSearchEngine(
     ): String {
         val builder = StringBuilder()
         val future = CompletableFuture<String>()
+        // The SDK supplies its cancellation handle with the first partial response.
+        val handle = CompletableFuture<StreamingHandle?>()
         model.chat(
             listOf(
                 SystemMessage(systemPrompt),
                 UserMessage(userMessage),
             ),
             object : StreamingChatResponseHandler {
+                override fun onPartialResponse(
+                    partialResponse: PartialResponse,
+                    context: PartialResponseContext,
+                ) {
+                    handle.complete(context.streamingHandle())
+                    if (!future.isCancelled) onPartialResponse(partialResponse.text())
+                }
+
                 override fun onPartialResponse(partialResponse: String) {
                     builder.append(partialResponse)
                     callbacks.forEach { it.onLLMNewToken(partialResponse) }
                 }
 
                 override fun onCompleteResponse(response: ChatResponse) {
+                    handle.complete(null)
                     future.complete(builder.toString().ifEmpty { response.aiMessage().text().orEmpty() })
                 }
 
                 override fun onError(error: Throwable) {
+                    handle.complete(null)
                     future.completeExceptionally(error)
                 }
             },
         )
-        return future.await()
+        return try {
+            future.await()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { handle.await()?.cancel() }
+            throw cancelled
+        }
     }
 
     /**
@@ -694,7 +719,6 @@ class GlobalSearchEngine(
                         point.copy(description = "----Analyst ${index + 1}----\nImportance Score: ${point.score}\n${point.description}")
                     }
                 }.sortedByDescending { it.score }
-        if (points.isEmpty() && !allowGeneralKnowledge) return null
         val evidence = mutableListOf<String>()
         var usedTokens = 0
         for (point in points) {
@@ -703,6 +727,7 @@ class GlobalSearchEngine(
             evidence += point.description
             usedTokens += pointTokens
         }
+        if (evidence.isEmpty() && !allowGeneralKnowledge) return null
         val context = evidence.joinToString("\n\n")
         val prompt =
             reduceSystemPrompt

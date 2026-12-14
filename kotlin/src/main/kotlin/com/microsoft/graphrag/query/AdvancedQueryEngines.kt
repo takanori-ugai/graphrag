@@ -170,12 +170,19 @@ class LocalQueryEngine(
         driftQuery: String?,
         driftFollowups: Int,
     ): String =
-        systemPrompt.renderQueryPrompt(
-            "context_data" to context,
-            "response_type" to responseType,
-            "global_query" to driftQuery.orEmpty(),
-            "followups" to driftFollowups,
-        )
+        systemPrompt
+            .renderQueryPrompt(
+                "context_data" to context,
+                "response_type" to responseType,
+                "global_query" to driftQuery.orEmpty(),
+                "followups" to driftFollowups,
+            ).let { rendered ->
+                buildString {
+                    append(rendered)
+                    if (!driftQuery.isNullOrBlank() && "{global_query}" !in systemPrompt) append("\nOverall question: $driftQuery")
+                    if (modelParams.jsonResponse) append("\nReturn a JSON object.")
+                }
+            }
 
     /**
      * Streams a completion for the given prompt, aggregates the emitted tokens, and parses the final response
