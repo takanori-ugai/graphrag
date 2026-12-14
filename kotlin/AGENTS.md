@@ -1,7 +1,7 @@
 # Agent Notes (kotlin)
 
 ## Project overview
-- Kotlin JVM application using Ktor, Koin, LangChain4j, and JavaFX.
+- Kotlin JVM command-line application using picocli and LangChain4j.
 - Main entrypoint defaults to `com.microsoft.graphrag.cli.GraphRagCliKt`.
 - Gradle Kotlin DSL build with ktlint and detekt.
 - Kotlin codebase converted from a Python program. LLM output format tends to be JSON.
