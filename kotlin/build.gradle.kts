@@ -1,4 +1,3 @@
-import io.gitlab.arturbosch.detekt.Detekt
 import org.jlleitschuh.gradle.ktlint.reporter.ReporterType
 import java.io.File
 
@@ -14,11 +13,6 @@ plugins {
 detekt {
     buildUponDefaultConfig = true
     config.setFrom(files("config/detekt.yml"))
-}
-
-// Detekt 1.x accepts JVM targets through 22. Analyze against the minimum supported JDK.
-tasks.withType<Detekt>().configureEach {
-    jvmTarget = "21"
 }
 
 group = "com.graphrag"
