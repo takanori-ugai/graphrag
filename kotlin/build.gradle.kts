@@ -46,7 +46,8 @@ application {
         } else {
             null
         }
-    applicationDefaultJvmArgs = listOf("--add-opens=java.base/java.nio=ALL-UNNAMED")
+    // Arrow 18 uses Netty's Unsafe-backed direct buffers, opt-in on JDK 25.
+    applicationDefaultJvmArgs = listOf("--add-opens=java.base/java.nio=ALL-UNNAMED", "-Dio.netty.noUnsafe=false")
     mainClass.set(requestedMain ?: "com.microsoft.graphrag.cli.GraphRagCliKt")
 }
 
@@ -109,7 +110,8 @@ dependencies {
 
 tasks {
     withType<Test> {
-        jvmArgs("-XX:+EnableDynamicAgentLoading", "--add-opens=java.base/java.nio=ALL-UNNAMED")
+        jvmArgs(application.applicationDefaultJvmArgs)
+        jvmArgs("-XX:+EnableDynamicAgentLoading")
         testLogging {
             events("passed", "skipped", "failed", "standardOut", "standardError")
             showStandardStreams = true
